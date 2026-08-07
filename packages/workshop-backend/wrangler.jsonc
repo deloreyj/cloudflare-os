@@ -56,6 +56,11 @@
       // login back to the waiting browser.
       "tag": "v2",
       "new_sqlite_classes": [ "PendingLogin" ]
+    },
+    {
+      // One deployment-wide OpenAI Codex OAuth credential, managed through the admin capability.
+      "tag": "v3",
+      "new_sqlite_classes": [ "SharedCodexCredentials" ]
     }
   ],
 

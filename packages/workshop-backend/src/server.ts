@@ -17,6 +17,7 @@ import { GatekeeperUiFrame } from "@gadgets/workshop-shared/gatekeeper";
 import { LanguageModelGatekeeper } from "./ai-models";
 import { getAiGatewayConfig } from "./ai-gateway.js";
 import { AdminSettings, AdminApiImpl } from "./admin-settings.js";
+import { SharedCodexCredentials } from "./shared-codex-credentials.js";
 import { BlueprintKvRecord, buildBlueprintArchiveStream, sanitizeBlueprintOutput, listFeaturedBlueprintsFromKv, parseBlueprintArchive, randomBlueprintId, readBlueprintContent, readBlueprintKvRecord } from "./blueprint-archive.js";
 import { GatekeeperConnectCallbackImpl, normalizeUsername, UserDurableObject, CLOUDFLARE_VENDOR_ID } from "./user";
 import { OverseerDurableObject, GatekeeperLoopback, CodeModeTailLoopback, AgentSpawnerGatekeeper, GatekeeperHookLoopback, GadgetTailLoopback, AgentSelfLoopback, TransientStubLoopback } from "./overseer";
@@ -46,8 +47,8 @@ function publicBlueprintInfo(id: string, metadata: BlueprintPublicInfo['metadata
 // Re-export entrypoint types from ai-models.ts.
 export { LanguageModelGatekeeper };
 
-// Re-export entrypoint types from admin-settings.ts.
-export { AdminSettings };
+// Re-export deployment-wide singleton entrypoint types.
+export { AdminSettings, SharedCodexCredentials };
 
 // Re-export entrypoint types from user.ts.
 export { UserDurableObject, GatekeeperConnectCallbackImpl };
@@ -584,7 +585,11 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
     let adminUserId = this.user.id.name!;
     // @ts-expect-error Cap'n Web RPC stubs and native RPC targets are compatible but the type
     //     system doesn't know this.
-    return new AdminApiImpl(this.adminSettings.getByName(""), adminUserId);
+    return new AdminApiImpl(
+        this.adminSettings.getByName(""),
+        this.ctx.exports.SharedCodexCredentials.getByName(""),
+        adminUserId,
+    );
   }
 }
 

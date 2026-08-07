@@ -1,4 +1,4 @@
-import { AdminApi, AdminFormat, AdminFormatPatch, AdminResourceVendor, AdminSettingsView, AmbientGatekeeperMode, BannerColor, BlueprintPublicInfo, MAX_ANNOUNCEMENT_LENGTH, MAX_INSTANCE_INSTRUCTIONS_LENGTH, MAX_SITE_NAME_LENGTH, isAmbientGatekeeperMode, isBannerColor, isHexColor } from '@gadgets/workshop-shared/api';
+import { AdminApi, AdminFormat, AdminFormatPatch, AdminResourceVendor, AdminSettingsView, AmbientGatekeeperMode, BannerColor, BlueprintPublicInfo, MAX_ANNOUNCEMENT_LENGTH, MAX_INSTANCE_INSTRUCTIONS_LENGTH, MAX_SITE_NAME_LENGTH, SharedCodexStatus, isAmbientGatekeeperMode, isBannerColor, isHexColor } from '@gadgets/workshop-shared/api';
 import { GatekeeperVendor } from '@gadgets/workshop-shared/gatekeeper';
 import { DurableObject } from 'cloudflare:workers';
 import { RpcTarget } from 'capnweb';
@@ -13,6 +13,7 @@ import { buildGatekeeperVendorMap } from './auth/auth-vendors.js';
 import { UserDurableObject } from './user.js';
 import { formatBlueprintsManifestVersion, installFormatBlueprints } from './format-blueprints.js';
 import { FORMAT_BLUEPRINTS } from './generated/format-blueprints.js';
+import type { SharedCodexCredentials } from './shared-codex-credentials.js';
 
 const logger = createWorkshopLogger("workshop.admin.settings");
 
@@ -554,7 +555,11 @@ export class AdminSettings extends DurableObject<Cloudflare.Env> {
 export class AdminApiImpl extends RpcTarget implements AdminApi {
   // `adminUserId` is the requesting admin's identity, forwarded to gatekeepers when listing the
   // resource catalog (some are RBAC-gated per user). It's plain data — not a user-DO dependency.
-  constructor(private admin: DurableObjectStub<AdminSettings>, private adminUserId: string) {
+  constructor(
+      private admin: DurableObjectStub<AdminSettings>,
+      private sharedCodex: DurableObjectStub<SharedCodexCredentials>,
+      private adminUserId: string,
+  ) {
     super();
   }
 
@@ -618,6 +623,22 @@ export class AdminApiImpl extends RpcTarget implements AdminApi {
       throw new Error(`Invalid accent color: ${color}`);
     }
     await this.admin.updateAdminConfig({ accentColor: color });
+  }
+
+  getSharedCodexStatus(): Promise<SharedCodexStatus> {
+    return this.sharedCodex.getStatus();
+  }
+
+  startSharedCodexAuthorization(): Promise<SharedCodexStatus> {
+    return this.sharedCodex.startAuthorization();
+  }
+
+  pollSharedCodexAuthorization(): Promise<SharedCodexStatus> {
+    return this.sharedCodex.pollAuthorization();
+  }
+
+  disconnectSharedCodex(): Promise<void> {
+    return this.sharedCodex.disconnect();
   }
 
   isBlueprintFeatured(blueprintId: string): Promise<boolean | null> {

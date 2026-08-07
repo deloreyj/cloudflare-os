@@ -742,11 +742,24 @@ export type AdminFormat = {
   bundled: boolean;
 };
 
+// Public, non-secret state for the deployment-wide shared Codex credential.
+export type SharedCodexAuthorization = {
+  verificationUri: string;
+  userCode: string;
+  intervalMs: number;
+  expiresAt: number;
+};
+
+export type SharedCodexStatus =
+  | { state: "disconnected" }
+  | ({ state: "authorizing" } & SharedCodexAuthorization)
+  | { state: "connected"; expiresAt: number };
+
 // Capability for managing deployment-wide admin settings, obtained via
 // AuthenticatedApi.getAdminApi() (which is null for non-admins). The access check happens when the
-// capability is minted, so these methods don't re-check. Covers branding, agent instructions, and
-// which gatekeeper connectors/resources are offered — NOT authentication config (that's env-var
-// driven). Each setter throws on invalid input.
+// capability is minted, so these methods don't re-check. Covers branding, agent instructions,
+// shared Codex authorization, and which gatekeeper connectors/resources are offered — NOT sign-in
+// authentication config (that's env-var driven). Each setter throws on invalid input.
 export interface AdminApi {
   // Read all admin-managed settings for the admin UI in one call.
   getSettings(): Promise<AdminSettingsView>;
@@ -789,6 +802,13 @@ export interface AdminApi {
   // Set the deployment accent color (hex, e.g. "#3b82f6"). Pass "" to reset to the default theme.
   // Rejects an invalid hex color.
   setAccentColor(color: string): Promise<void>;
+
+  // Manage the deployment-wide Codex subscription. OAuth credentials remain server-side; the
+  // authorization state exposes only the URL and short user code needed to complete device login.
+  getSharedCodexStatus(): Promise<SharedCodexStatus>;
+  startSharedCodexAuthorization(): Promise<SharedCodexStatus>;
+  pollSharedCodexAuthorization(): Promise<SharedCodexStatus>;
+  disconnectSharedCodex(): Promise<void>;
 
   // Returns whether the blueprint is featured on the deployment. Returns null when the blueprint
   // can't be featured (e.g. it isn't a listable blueprint).

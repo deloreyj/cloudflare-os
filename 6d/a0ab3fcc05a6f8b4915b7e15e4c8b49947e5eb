@@ -1,0 +1,21 @@
+packages/workshop-backend/worker-configuration.d.ts
+  s_761c1338c3fbb0::t_95bb72e7337d17 2,14
+scripts/testdata/golden-manifest.json
+  s_761c1338c3fbb0::t_8c4e9a6d9549f2 1098-1103
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "6da0ab3fcc05a6f8b4915b7e15e4c8b49947e5eb",
+  "prompts": {},
+  "sessions": {
+    "s_761c1338c3fbb0": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "019fd716-c281-7eff-9c9c-c2a6c98b4d7a",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "James Delorey <jdelorey@cloudflare.com>"
+    }
+  }
+}

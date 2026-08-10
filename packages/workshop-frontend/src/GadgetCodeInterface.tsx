@@ -1,6 +1,6 @@
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react'
 import { useKumoToastManager } from '@cloudflare/kumo'
-import { DownloadSimple } from '@phosphor-icons/react'
+import { DownloadSimple, FolderOpen } from '@phosphor-icons/react'
 import { Overseer, CodeSubscriber, CodeUpdate } from '@gadgets/workshop-shared/api'
 import { RpcStub, RpcTarget } from 'capnweb'
 import * as Y from 'yjs'
@@ -65,6 +65,7 @@ interface GadgetCodeInterfaceProps {
   isAgentActive: boolean
   isVisible?: boolean
   onHasCodeChange?: (hasCode: boolean) => void
+  suppressMobileFileButton?: boolean
 }
 
 function didFileChange(originalMap: Y.Map<Y.Text>, previewMap: Y.Map<Y.Text>, filename: string) {
@@ -133,7 +134,7 @@ type QueuedCodeUpdate = {
   update: Uint8Array
 }
 
-export default function GadgetCodeInterface({ overseer, filesRoot, height = '100%', onCodeChange, selectedChatId = null, proposedChanges, draftProposedChanges, streamingProposedChanges, streamingActiveFile, isAgentActive, isVisible = true, onHasCodeChange }: GadgetCodeInterfaceProps) {
+export default function GadgetCodeInterface({ overseer, filesRoot, height = '100%', onCodeChange, selectedChatId = null, proposedChanges, draftProposedChanges, streamingProposedChanges, streamingActiveFile, isAgentActive, isVisible = true, onHasCodeChange, suppressMobileFileButton = false }: GadgetCodeInterfaceProps) {
   const toasts = useKumoToastManager()
   const branchMode = selectedChatId !== null
 
@@ -157,6 +158,7 @@ export default function GadgetCodeInterface({ overseer, filesRoot, height = '100
   // React state for UI
   const [fileNames, setFileNames] = useState<string[]>([])
   const [activeFile, setActiveFile] = useState<string | null>(null)
+  const [isMobileFileSidebarOpen, setIsMobileFileSidebarOpen] = useState(false)
   const fileSidebarRef = useRef<FileSidebarHandle | null>(null)
   const [isReady, setIsReady] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -225,6 +227,10 @@ export default function GadgetCodeInterface({ overseer, filesRoot, height = '100
     setActiveFile(null)
     hasUserSwitchedFilesThisTurnRef.current = false
   }, [filesRoot])
+
+  useEffect(() => {
+    if (!isVisible) setIsMobileFileSidebarOpen(false)
+  }, [isVisible])
 
   // Set up Y.Map observer to sync file list to React state
   useEffect(() => {
@@ -707,6 +713,7 @@ export default function GadgetCodeInterface({ overseer, filesRoot, height = '100
       hasUserSwitchedFilesThisTurnRef.current = true
     }
     setActiveFile(filename)
+    setIsMobileFileSidebarOpen(false)
   }
 
   // Handle file creation
@@ -725,6 +732,7 @@ export default function GadgetCodeInterface({ overseer, filesRoot, height = '100
     // Create new Y.Text for the file
     filesMap.set(filename, new Y.Text())
     setActiveFile(filename)
+    setIsMobileFileSidebarOpen(false)
     toasts.add({ title: `Created file: ${filename}`, variant: 'success' })
   }
 
@@ -859,23 +867,36 @@ export default function GadgetCodeInterface({ overseer, filesRoot, height = '100
           <span>Connection issue - changes will be saved when connection is restored</span>
         </div>
       )}
-      <div style={{ display: 'flex', flex: 1, minHeight: 0 }}>
-        <FileSidebar
-          ref={fileSidebarRef}
-          files={displayedFiles}
-          activeFile={activeFile}
-          streamingActiveFile={streamingActiveFile}
-          dirtyFiles={new Set()}
-          changedFiles={changedFiles}
-          fileChangeStatuses={fileChangeStatuses}
-          isDiffMode={isDiffMode}
-          editLocked={isEditingLocked}
-          onFileSelect={handleFileSelect}
-          onFileCreate={handleFileCreate}
-          onFileDelete={handleFileDelete}
-          onFileRename={handleFileRename}
-          onFileDownload={handleFileDownload}
-        />
+      <div className="relative flex flex-1 min-h-0">
+        {isMobileFileSidebarOpen && (
+          <button
+            type="button"
+            aria-label="Close files drawer"
+            onClick={() => setIsMobileFileSidebarOpen(false)}
+            className="absolute inset-0 z-20 bg-black/30 md:hidden"
+          />
+        )}
+        <div
+          className={`${isMobileFileSidebarOpen ? 'absolute' : 'hidden'} inset-y-0 left-0 z-30 shadow-xl md:static md:z-auto md:block md:shadow-none`}
+        >
+          <FileSidebar
+            ref={fileSidebarRef}
+            files={displayedFiles}
+            activeFile={activeFile}
+            streamingActiveFile={streamingActiveFile}
+            dirtyFiles={new Set()}
+            changedFiles={changedFiles}
+            fileChangeStatuses={fileChangeStatuses}
+            isDiffMode={isDiffMode}
+            editLocked={isEditingLocked}
+            onFileSelect={handleFileSelect}
+            onFileCreate={handleFileCreate}
+            onFileDelete={handleFileDelete}
+            onFileRename={handleFileRename}
+            onFileDownload={handleFileDownload}
+            onClose={() => setIsMobileFileSidebarOpen(false)}
+          />
+        </div>
         <div className="flex flex-col bg-kumo-base" style={{ flex: 1, minWidth: 0 }}>
           {activeFile && (
             <div className="flex h-9 shrink-0 items-center justify-between gap-3 border-b border-kumo-line bg-kumo-base px-3">
@@ -933,6 +954,17 @@ export default function GadgetCodeInterface({ overseer, filesRoot, height = '100
             )}
           </div>
         </div>
+        {!isMobileFileSidebarOpen && (
+          <button
+            type="button"
+            aria-label="Open files"
+            onClick={() => setIsMobileFileSidebarOpen(true)}
+            className={`absolute bottom-3 left-3 z-10 inline-flex h-9 items-center gap-1.5 rounded-xl border border-kumo-line bg-kumo-base/95 px-3 text-[13px] font-medium text-kumo-subtle shadow-lg backdrop-blur-md transition-[background-color,color,opacity] hover:bg-kumo-tint hover:text-kumo-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-ring md:hidden ${suppressMobileFileButton ? 'pointer-events-none opacity-0' : ''}`}
+          >
+            <FolderOpen size={16} />
+            Files
+          </button>
+        )}
       </div>
     </div>
   )

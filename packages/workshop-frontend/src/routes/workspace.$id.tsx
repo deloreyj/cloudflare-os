@@ -6,6 +6,11 @@ type GadgetSearch = {
   // Selected workpiece (gadget) ID. Workpiece IDs start at 0, so parsing must not treat 0 as
   // absent.
   w?: number
+  // Nonce-protected loopback WebSocket opened by `gadget dev`. It is intentionally kept in the
+  // editor URL so the bridge stays mounted while the user switches between App, Code, and
+  // Connections.
+  localDev?: string
+  localDevGadget?: number
 }
 
 function parseIntParam(value: unknown): number | undefined {
@@ -24,5 +29,7 @@ export const Route = createFileRoute('/workspace/$id')({
       : typeof search.chat === 'string' ? Number(search.chat) || undefined
       : undefined,
     w: parseIntParam(search.w),
+    localDev: typeof search.localDev === 'string' ? search.localDev : undefined,
+    localDevGadget: parseIntParam(search.localDevGadget),
   }),
 })

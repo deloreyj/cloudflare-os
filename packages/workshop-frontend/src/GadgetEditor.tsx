@@ -55,6 +55,7 @@ import WorkspaceOpenErrorPage from './components/WorkspaceOpenErrorPage'
 import { useWorkspaceOpen } from './useWorkspaceOpen'
 import { reportIssue } from './errorReporting'
 import GadgetExportMenu from './GadgetExportMenu'
+import { useLocalDevSession } from './useLocalDevSession'
 
 const NO_GADGETS: ReadonlySet<WorkpieceId> = new Set()
 
@@ -421,8 +422,8 @@ export default function GadgetEditor() {
   const navigate = useNavigate()
   const { authenticatedApi } = useAuthenticatedApi()
 
-  const { chat: chatParam, w: workpieceParam } = useSearch({ strict: false }) as
-    { chat?: number; w?: number }
+  const { chat: chatParam, w: workpieceParam, localDev, localDevGadget } = useSearch({ strict: false }) as
+    { chat?: number; w?: number; localDev?: string; localDevGadget?: number }
   const urlChatId = chatParam !== undefined ? chatParam : null
   const urlWorkpieceId = workpieceParam !== undefined ? workpieceParam : null
 
@@ -700,6 +701,17 @@ export default function GadgetEditor() {
   }, [id, workpiecesReady, workspaceView, allGadgets, metadata?.defaultGadgetId])
 
   const selectedFilesRoot = selectedGadgetSummary?.filesRoot
+  const localDevWorkpiece = localDevGadget === undefined
+    ? selectedGadgetSummary
+    : workpieces.get(localDevGadget)
+  const sendLocalDevClientLog = useLocalDevSession({
+    callback: localDev,
+    overseer: overseer?.stub ?? null,
+    workspaceId: metadata?.id,
+    workspaceTitle: metadata?.title,
+    workpiece: localDevWorkpiece,
+    onCodeUpdate: () => setUiReloadTrigger(t => t + 1),
+  })
   // The stub for the selected gadget arrives via an effect; during a switch it briefly lags the
   // selection, in which case gadget-dependent views render their empty states for a frame.
   const selectedGadgetStub =
@@ -817,11 +829,12 @@ export default function GadgetEditor() {
   const handleClientConsoleLog = useCallback((log: ConsoleLogEvent) => {
     const method = (console as any)[log.level] ?? console.log
     method('client:', ...log.message)
+    sendLocalDevClientLog(log)
     if (selectedChatIdRef.current !== null) {
       consoleLogBufferRef.current.push({ ...log, source: 'client' as const })
       setConsoleLogCount(consoleLogBufferRef.current.length)
     }
-  }, [])
+  }, [sendLocalDevClientLog])
 
   const persistChatWidth = useCallback((width: number) => {
     try {

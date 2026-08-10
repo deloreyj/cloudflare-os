@@ -195,3 +195,6 @@ root.render(
     </FrontendErrorBoundary>
   </StrictMode>
 )
+
+// The inline bootstrap in index.html owns recovery when a hashed module cannot start at all.
+window.dispatchEvent(new Event('workshop-client-ready'))

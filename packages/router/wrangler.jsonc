@@ -21,13 +21,9 @@
     "directory": "../workshop-frontend/dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": [
-      "/api",
-      "/api/*",
-      "/blueprint-screenshot",
-      "/blueprint-screenshot/*",
-      "/gatekeeper/*"
-    ]
+    // The router sets explicit cache policy on the SPA shell and prevents a missing hashed bundle
+    // from being answered by the SPA fallback. This requires seeing asset requests first.
+    "run_worker_first": true
   },
 
   "observability": {

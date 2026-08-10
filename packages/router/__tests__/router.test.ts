@@ -10,6 +10,10 @@ function stubFetcher(label: string): Fetcher {
   } as unknown as Fetcher;
 }
 
+function responseFetcher(response: () => Response): Fetcher {
+  return { fetch: async () => response() } as unknown as Fetcher;
+}
+
 function makeEnv(extra: Record<string, unknown> = {}): Env {
   return {
     WORKSHOP_BACKEND: stubFetcher('backend'),
@@ -18,9 +22,12 @@ function makeEnv(extra: Record<string, unknown> = {}): Env {
 }
 
 async function route(env: Env, path: string): Promise<string> {
+  return (await routeResponse(env, path)).text();
+}
+
+async function routeResponse(env: Env, path: string): Promise<Response> {
   const req = new Request(`https://example.com${path}`);
-  const res = await router.fetch!(req, env, {} as ExecutionContext);
-  return res.text();
+  return router.fetch!(req, env, {} as ExecutionContext);
 }
 
 describe('router fetch', () => {
@@ -73,6 +80,39 @@ describe('router fetch', () => {
     expect(await route(env, '/gatekeeper/not-installed')).toBe('assets');
   });
 
+  it('prevents navigation HTML from surviving a deployment switch', async () => {
+    const env = makeEnv({
+      ASSETS: responseFetcher(() => new Response('<!doctype html>', {
+        headers: { 'Content-Type': 'text/html' },
+      })),
+    });
+    const response = await routeResponse(env, '/workspace/123');
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+  });
+
+  it('serves hashed assets immutably and with MIME sniffing disabled', async () => {
+    const env = makeEnv({
+      ASSETS: responseFetcher(() => new Response('export {}', {
+        headers: { 'Content-Type': 'text/javascript' },
+      })),
+    });
+    const response = await routeResponse(env, '/assets/index-current.js');
+    expect(response.headers.get('Cache-Control')).toBe('public, max-age=31536000, immutable');
+    expect(response.headers.get('X-Content-Type-Options')).toBe('nosniff');
+  });
+
+  it('returns 404 instead of SPA HTML for a missing hashed asset', async () => {
+    const env = makeEnv({
+      ASSETS: responseFetcher(() => new Response('<!doctype html>', {
+        headers: { 'Content-Type': 'text/html' },
+      })),
+    });
+    const response = await routeResponse(env, '/assets/index-retired.js');
+    expect(response.status).toBe(404);
+    expect(response.headers.get('Content-Type')).toBe('text/plain; charset=utf-8');
+    expect(await response.text()).toBe('Not Found');
+  });
+
   // Dev has no ASSETS binding: the backend serves the frontend from its own assets binding in
   // `run-local` mode, and in normal dev mode you open the Vite server on :3000 directly.
   it('falls through to the backend when ASSETS is absent', async () => {
@@ -105,18 +145,12 @@ describe('router email', () => {
 });
 
 // The deploy service renders customer instances from this config (via the release manifest), so
-// the asset-routing contract must hold: worker-first prefixes cover every dynamic route, or asset
-// 404 handling would swallow API and gatekeeper traffic.
+// the asset-routing contract must let the router enforce cache policy and dispatch dynamic routes.
 describe('wrangler.jsonc contract', () => {
   const config = parse(wranglerConfigText);
 
-  it('runs the worker first for API, screenshot, and gatekeeper prefixes', () => {
-    const first: string[] = config.assets.run_worker_first;
-    expect(first).toContain('/api');
-    expect(first).toContain('/api/*');
-    expect(first).toContain('/blueprint-screenshot');
-    expect(first).toContain('/blueprint-screenshot/*');
-    expect(first).toContain('/gatekeeper/*');
+  it('runs the worker first for every request', () => {
+    expect(config.assets.run_worker_first).toBe(true);
   });
 
   it('serves the frontend as a single-page application', () => {

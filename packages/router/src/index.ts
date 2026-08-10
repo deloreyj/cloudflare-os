@@ -12,6 +12,52 @@
 type EmailEntrypoint = CloudflareWorkersModule.WorkerEntrypoint &
     Required<Pick<CloudflareWorkersModule.WorkerEntrypoint, "email">>;
 
+const IMMUTABLE_ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable";
+
+function responseWithHeaders(response: Response, updates: Record<string, string>): Response {
+  let headers = new Headers(response.headers);
+  for (let [name, value] of Object.entries(updates)) headers.set(name, value);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+async function serveFrontendAsset(request: Request, assets: Fetcher): Promise<Response> {
+  let response = await assets.fetch(request);
+  let contentType = response.headers.get("Content-Type") ?? "";
+  let pathname = new URL(request.url).pathname;
+
+  // SPA fallback must never turn a retired hashed bundle into a successful HTML response. A
+  // module request receiving index.html fails before React can render its own recovery UI.
+  if (pathname.startsWith("/assets/") && contentType.startsWith("text/html")) {
+    return new Response("Not Found", {
+      status: 404,
+      headers: {
+        "Cache-Control": "no-store",
+        "Content-Type": "text/plain; charset=utf-8",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  }
+
+  if (pathname.startsWith("/assets/") && response.ok) {
+    return responseWithHeaders(response, {
+      "Cache-Control": IMMUTABLE_ASSET_CACHE_CONTROL,
+      "X-Content-Type-Options": "nosniff",
+    });
+  }
+
+  // Navigation responses name content-hashed bundles from the same deployment. They must never
+  // survive a deployment switch in a browser or intermediary cache.
+  if (contentType.startsWith("text/html")) {
+    return responseWithHeaders(response, { "Cache-Control": "no-store" });
+  }
+
+  return response;
+}
+
 export interface Env {
   WORKSHOP_BACKEND: Fetcher;
   // Present in production (wrangler.jsonc assets stanza); absent in dev.
@@ -45,7 +91,7 @@ export default {
     // callbacks.
 
     if (env.ASSETS) {
-      return env.ASSETS.fetch(req);
+      return serveFrontendAsset(req, env.ASSETS);
     }
 
     // Dev only: with no assets binding here, everything else goes to the backend.

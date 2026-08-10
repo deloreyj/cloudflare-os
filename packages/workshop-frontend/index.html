@@ -8,6 +8,78 @@
     <meta http-equiv="Content-Security-Policy" content="frame-src srcdoc:;">
 
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <!-- iOS does not use the runtime-updated favicon for Home Screen installs. The configured
+         deployment logo is already served as a public PNG from this stable URL. -->
+    <link rel="apple-touch-icon" href="/api/site-logo" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <script>
+      // Home Screen web apps can resume a suspended client after a deployment, and a retired
+      // hashed module can fail before React starts. Keep this recovery outside the client bundle.
+      (() => {
+        const recoveryKey = 'workshop-client-recovery'
+        const recoveryParam = '__client-reload'
+
+        function recover() {
+          const now = Date.now()
+          const lastRecovery = Number(sessionStorage.getItem(recoveryKey) ?? 0)
+          if (now - lastRecovery < 60_000) return
+          sessionStorage.setItem(recoveryKey, String(now))
+          const url = new URL(location.href)
+          url.searchParams.set(recoveryParam, now.toString(36))
+          location.replace(url)
+        }
+
+        function entryModule(documentRoot) {
+          return documentRoot.querySelector('script[type="module"][src]')?.getAttribute('src')
+        }
+
+        async function checkForUpdate() {
+          const currentEntry = entryModule(document)
+          if (!currentEntry) return
+          try {
+            const checkUrl = new URL('/', location.origin)
+            checkUrl.searchParams.set('__client-check', Date.now().toString(36))
+            const response = await fetch(checkUrl, { cache: 'no-store', headers: { Accept: 'text/html' } })
+            if (!response.ok) return
+            const nextDocument = new DOMParser().parseFromString(await response.text(), 'text/html')
+            const nextEntry = entryModule(nextDocument)
+            if (nextEntry && nextEntry !== currentEntry) recover()
+          } catch {
+            // Being offline is not an update signal; normal RPC reconnection handles recovery.
+          }
+        }
+
+        addEventListener('error', (event) => {
+          const target = event.target
+          if (target instanceof HTMLScriptElement && target.type === 'module') recover()
+        }, true)
+        addEventListener('unhandledrejection', (event) => {
+          const message = String(event.reason?.message ?? event.reason ?? '')
+          if (/dynamically imported module|importing a module script failed|module script.*failed|load failed/i.test(message)) {
+            recover()
+          }
+        })
+
+        let wasHidden = false
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'hidden') wasHidden = true
+          else if (wasHidden) {
+            wasHidden = false
+            void checkForUpdate()
+          }
+        })
+        addEventListener('pageshow', (event) => {
+          if (event.persisted) void checkForUpdate()
+        })
+        addEventListener('workshop-client-ready', () => {
+          sessionStorage.removeItem(recoveryKey)
+          const url = new URL(location.href)
+          if (!url.searchParams.has(recoveryParam)) return
+          url.searchParams.delete(recoveryParam)
+          history.replaceState(history.state, '', url)
+        }, { once: true })
+      })()
+    </script>
     <title>Cloudflare OS</title>
   </head>
   <body>

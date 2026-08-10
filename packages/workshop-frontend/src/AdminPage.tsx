@@ -13,6 +13,7 @@ import AdminFormatsPanel from './components/format/AdminFormatsPanel'
 // Preset accent colors offered in the Theme section ('' = default brand).
 const ACCENT_PRESETS: { label: string; value: string }[] = [
   { label: 'Default', value: '' },
+  { label: 'Delorey Red', value: '#952328' },
   { label: 'Blue', value: '#3b82f6' },
   { label: 'Green', value: '#16a34a' },
   { label: 'Purple', value: '#7c3aed' },

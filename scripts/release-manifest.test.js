@@ -165,6 +165,9 @@ test("worker entries carry the deploy contract", () => {
   assert.equal(workers["gatekeeper-scheduler"].preinstall, true);
   assert.equal(workers["gatekeeper-scheduler"].singleton, true);
   assert.deepEqual(workers["gatekeeper-scheduler"].inputs, []);
+  assert.equal(workers["gatekeeper-continente"].preinstall, true);
+  assert.equal(workers["gatekeeper-continente"].singleton, true);
+  assert.deepEqual(workers["gatekeeper-continente"].inputs, []);
   assert.equal(google.preinstall, undefined);
   assert.equal(google.singleton, undefined);
   for (const [name, entry] of Object.entries(workers)) {

@@ -195,6 +195,54 @@
         "BASE_URL": "$PUBLIC_BASE_URL/gatekeeper/context"
       }
     },
+    "gatekeeper-continente": {
+      "bindings": [],
+      "compatibilityDate": "2026-02-02",
+      "compatibilityFlags": [
+        "allow_irrevocable_stub_storage"
+      ],
+      "inputs": [],
+      "installable": true,
+      "kind": "gatekeeper",
+      "mainModule": "continente.js",
+      "migrations": [
+        {
+          "new_sqlite_classes": [
+            "ContinenteGatekeeper"
+          ],
+          "tag": "v0"
+        },
+        {
+          "new_sqlite_classes": [
+            "ContinenteUserAccount",
+            "ContinenteCartGatekeeper"
+          ],
+          "tag": "v1"
+        }
+      ],
+      "modules": [
+        {
+          "name": "continente.js",
+          "r2Key": "blobs/modules/a43af39df38a65f2c84c5fee94576fd02f90aed1a6ee0b8be79bb4cf83c69272",
+          "sha256": "a43af39df38a65f2c84c5fee94576fd02f90aed1a6ee0b8be79bb4cf83c69272",
+          "size": 63,
+          "type": "esm"
+        }
+      ],
+      "observability": {
+        "enabled": true,
+        "head_sampling_rate": 1,
+        "logs": {
+          "invocation_logs": false
+        }
+      },
+      "preinstall": true,
+      "shortName": "continente",
+      "singleton": true,
+      "vars": {
+        "BASE_URL": "$PUBLIC_BASE_URL/gatekeeper/continente"
+      }
+    },
     "gatekeeper-email": {
       "bindings": [],
       "compatibilityDate": "2026-02-02",

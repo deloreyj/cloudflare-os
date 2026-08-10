@@ -1785,6 +1785,7 @@ export const ChatInput = ({
   onStop,
   showThinkingTraces = true,
   onToggleThinkingTraces,
+  leadingAction,
 }: {
   createCapsuleGatekeeper: (
     accountId: number,
@@ -1832,6 +1833,7 @@ export const ChatInput = ({
   onStop?: () => void;
   showThinkingTraces?: boolean;
   onToggleThinkingTraces?: () => void;
+  leadingAction?: ReactNode;
   /** Show the "Pre-approve actions" menu item (only when there are uncovered candidates). */
   /** Open the pre-approval dialog (owned by the parent). */
   /** Called after a gatekeeper is connected via the attach flow, so the parent can refresh the
@@ -3285,6 +3287,7 @@ export const ChatInput = ({
         {/* Footer row: connection/options left, model + send right */}
         <div className="flex items-center justify-between gap-1.5 px-3 pb-1.5">
           <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+            {leadingAction}
             <DropdownMenu>
               <DropdownMenu.Trigger
                 render={
@@ -4080,6 +4083,9 @@ interface ChatInterfaceProps {
   // The output format a workpiece was built as, so a created-app card can name and draw it as the
   // Document (or whatever) it is rather than a generic app.
   outputOfWorkpiece: (gadgetId: WorkpieceId) => BlueprintOutput | undefined;
+  externalMessage?: { id: number; text: string } | null;
+  onExternalMessageConsumed?: (id: number) => void;
+  composerLeadingAction?: ReactNode;
 }
 
 // Bucket a chat's lastActive into a time grouping for the chat list.
@@ -4261,6 +4267,9 @@ function ChatInterface({
   constrainChatWidth,
   onOpenGadget,
   outputOfWorkpiece,
+  externalMessage,
+  onExternalMessageConsumed,
+  composerLeadingAction,
 }: ChatInterfaceProps) {
   // Persistent cache that survives reconnects
   const toasts = useKumoToastManager();
@@ -5397,6 +5406,19 @@ function ChatInterface({
       throw err;
     }
   };
+
+  const handleExternalMessageRef = useRef(handleSend);
+  handleExternalMessageRef.current = handleSend;
+  const lastExternalMessageIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!externalMessage || lastExternalMessageIdRef.current === externalMessage.id) return;
+
+    lastExternalMessageIdRef.current = externalMessage.id;
+    void handleExternalMessageRef.current(externalMessage.text)
+      .catch(() => undefined)
+      .finally(() => onExternalMessageConsumed?.(externalMessage.id));
+  }, [externalMessage, onExternalMessageConsumed]);
 
   // Handle creating a new chat from the sidebar (always creates, never sends to existing)
   const handleNewChatSend = async (
@@ -6660,6 +6682,7 @@ function ChatInterface({
             onToggleThinkingTraces={toggleShowThinkingTraces}
             minRows={2}
             newChat
+            leadingAction={composerLeadingAction}
           />
           {/* Reserve the same height as the token/cost row to avoid layout shift. */}
           <div aria-hidden className="min-h-[1rem]" />
@@ -7621,6 +7644,7 @@ function ChatInterface({
                     onStop={handleStop}
                     showThinkingTraces={showThinkingTraces}
                     onToggleThinkingTraces={toggleShowThinkingTraces}
+                    leadingAction={composerLeadingAction}
                     blockedReason={
                       hasPendingConnectionRequest
                         ? "Set up or deny the connection request above to continue."

@@ -1,6 +1,6 @@
-import { useState, useEffect, useCallback, useMemo, useRef, type PointerEvent as ReactPointerEvent } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef, type FormEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { useParams, useNavigate, useSearch, Link } from '@tanstack/react-router'
-import { useKumoToastManager } from '@cloudflare/kumo'
+import { DropdownMenu, useKumoToastManager } from '@cloudflare/kumo'
 import {
   ShareNetwork,
   Pencil,
@@ -10,6 +10,8 @@ import {
   Blueprint,
   Trash,
   ArrowsOutSimple,
+  ArrowUp,
+  SquaresFour,
   Pulse,
   type Icon,
 } from '@phosphor-icons/react'
@@ -321,6 +323,59 @@ function PaneTab({
   )
 }
 
+type MobileEditorSurface = 'conversation' | RightTab
+
+function MobileViewMenu({
+  active,
+  tabs,
+  onSelect,
+  onOpenChange,
+}: {
+  active: MobileEditorSurface
+  tabs: { value: RightTab; label: string }[]
+  onSelect: (surface: MobileEditorSurface) => void
+  onOpenChange?: (open: boolean) => void
+}) {
+  const options: { value: MobileEditorSurface; label: string }[] = [
+    { value: 'conversation', label: 'Chat' },
+    ...tabs,
+  ]
+
+  return (
+    <DropdownMenu onOpenChange={onOpenChange}>
+      <DropdownMenu.Trigger
+        render={
+          <button
+            type="button"
+            aria-label="Choose workspace view"
+            className="group flex h-8 w-8 flex-shrink-0 cursor-pointer items-center justify-center rounded-lg text-kumo-inactive transition-[background-color,color,transform] duration-150 ease-out hover:bg-kumo-tint hover:text-kumo-subtle focus-visible:bg-kumo-tint focus-visible:text-kumo-subtle focus-visible:outline-none active:scale-[0.96] data-[popup-open]:bg-kumo-tint data-[popup-open]:text-kumo-subtle"
+          >
+            <SquaresFour size={18} />
+          </button>
+        }
+      />
+      <DropdownMenu.Content
+        sideOffset={8}
+        collisionPadding={12}
+        className="themed-floating-shadow-lg !z-[1100] !min-w-[170px] rounded-xl border border-kumo-line/70 bg-kumo-base p-1"
+      >
+        {options.map(option => (
+          <DropdownMenu.Item
+            key={option.value}
+            onClick={() => onSelect(option.value)}
+            className="!h-auto rounded-lg !px-2.5 !py-2 text-[13px] leading-4 font-normal tracking-[-0.15px] text-kumo-subtle transition-colors data-highlighted:bg-kumo-tint/70 data-highlighted:text-kumo-default"
+          >
+            <span className="min-w-0 flex-1 truncate">{option.label}</span>
+            {active === option.value && (
+              <Check size={13} weight="bold" className="ml-3 flex-shrink-0 text-kumo-brand" />
+            )}
+          </DropdownMenu.Item>
+        ))}
+      </DropdownMenu.Content>
+    </DropdownMenu>
+  )
+}
+
 const CHAT_WIDTH_STORAGE_KEY = 'gadgets:workshop:chatWidth'
 // Keep the old key prefix so existing "open" / "closed" preferences can migrate lazily.
 const WORKSPACE_VIEW_STORAGE_KEY_PREFIX = 'gadgets:workshop:workspaceVisibility:'
@@ -329,6 +384,7 @@ const MIN_CHAT_WIDTH = 280
 const MIN_WORKSPACE_WIDTH = 400
 const DEFAULT_CHAT_WIDTH = 420
 const WORKSPACE_TRANSITION_MS = 200
+const MOBILE_EDITOR_QUERY = '(max-width: 767px)'
 
 const isBrowser = typeof window !== 'undefined'
 
@@ -483,6 +539,17 @@ export default function GadgetEditor() {
   const [chatWidth, setChatWidth] = useState(getInitialChatWidth)
   const chatWidthRef = useRef(chatWidth)
   const [isResizing, setIsResizing] = useState(false)
+  const [isMobileLayout, setIsMobileLayout] = useState(
+    () => isBrowser && window.matchMedia(MOBILE_EDITOR_QUERY).matches,
+  )
+  const [mobileSurface, setMobileSurface] = useState<'app' | 'conversation'>('app')
+  const [mobilePrompt, setMobilePrompt] = useState('')
+  const [mobilePromptRequest, setMobilePromptRequest] = useState<{
+    id: number
+    text: string
+  } | null>(null)
+  const [mobileViewMenuOpen, setMobileViewMenuOpen] = useState(false)
+  const mobilePromptRequestIdRef = useRef(0)
   const [activeTab, setActiveTab] = useState<RightTab>('app')
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView | null>(() =>
     getStoredWorkspaceView(id)
@@ -779,7 +846,9 @@ export default function GadgetEditor() {
   const showFullEditor = layoutModeReady && (
     showingActivity || (hasAnyApps && (workspaceView === null ? !simpleMode : workspaceView.mode === 'app'))
   )
-  const showOutputRail = layoutModeReady && hasAnyApps && !showFullEditor
+  const mobileShowsApp = isMobileLayout && hasAnyApps && mobileSurface === 'app'
+  const hideMobileEditorTopBar = mobileShowsApp && activeTab === 'app'
+  const showOutputRail = !isMobileLayout && layoutModeReady && hasAnyApps && !showFullEditor
   const paneShowsActivity = showingActivity || activityClosing
   useEffect(() => {
     if (!activityClosing) return
@@ -931,6 +1000,14 @@ export default function GadgetEditor() {
     return () => window.removeEventListener('resize', handleResize)
   }, [])
 
+  useEffect(() => {
+    const media = window.matchMedia(MOBILE_EDITOR_QUERY)
+    const handleChange = () => setIsMobileLayout(media.matches)
+    handleChange()
+    media.addEventListener('change', handleChange)
+    return () => media.removeEventListener('change', handleChange)
+  }, [])
+
   // ── chat count / auto-switch ─────────────────────────────────────────────────
   const handleChatCountChange = useCallback((count: number, chatZeroExists: boolean) => {
     setChatCount(count)
@@ -987,6 +1064,30 @@ export default function GadgetEditor() {
     setActiveTab(tab)
   }, [])
 
+  const handleMobileSurfaceSelect = useCallback((surface: MobileEditorSurface) => {
+    if (surface === 'conversation') {
+      setMobileSurface('conversation')
+      return
+    }
+    handleTabSelect(surface)
+    setMobileSurface('app')
+  }, [handleTabSelect])
+
+  const handleMobilePromptSubmit = useCallback((event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const text = mobilePrompt.trim()
+    if (!text) return
+
+    mobilePromptRequestIdRef.current += 1
+    setMobilePromptRequest({ id: mobilePromptRequestIdRef.current, text })
+    setMobilePrompt('')
+    setMobileSurface('conversation')
+  }, [mobilePrompt])
+
+  const handleMobilePromptConsumed = useCallback((requestId: number) => {
+    setMobilePromptRequest(current => current?.id === requestId ? null : current)
+  }, [])
+
   useEffect(() => {
     setProposedChanges(undefined)
     setDraftProposedChanges(undefined)
@@ -1007,6 +1108,9 @@ export default function GadgetEditor() {
     knownWorkpieceIdsRef.current = null
     turnOutputRef.current = null
     setUserNavigatedToList(false)
+    setMobileSurface('app')
+    setMobilePrompt('')
+    setMobilePromptRequest(null)
   }, [id])
 
   // ── navigation helper ────────────────────────────────────────────────────────
@@ -1261,7 +1365,9 @@ export default function GadgetEditor() {
   // ── shared height tokens ──────────────────────────────────────────────────────
   const TOPBAR_H = 56   // h-14 (matches home page Header)
   const TABBAR_H = 48   // h-12
-  const RIGHT_CONTENT_H = `calc(100vh - ${TOPBAR_H}px - ${TABBAR_H}px)`
+  const MOBILE_PROMPT_BAR_H = 56
+  const visibleTopBarHeight = hideMobileEditorTopBar ? 0 : TOPBAR_H
+  const RIGHT_CONTENT_H = `calc(100vh - ${visibleTopBarHeight}px - ${isMobileLayout ? MOBILE_PROMPT_BAR_H : TABBAR_H}px)`
 
   // ── error / loading states ────────────────────────────────────────────────────
   if (error?.kind === 'open') {
@@ -1334,9 +1440,9 @@ export default function GadgetEditor() {
   // ── always render the full two-pane edit layout; preview overlays on top ──────
   return (
     <div className="flex flex-col h-screen overflow-hidden bg-kumo-base relative">
-      {/* ═══ SHARED TOP BAR (visible in both modes) ════════════════════════════ */}
+      {/* ═══ SHARED TOP BAR (the mobile live-app surface gives this space to the gadget) ═══ */}
       <div
-        className="relative flex items-center justify-between px-4 sm:px-6 backdrop-blur-md border-b border-kumo-line flex-shrink-0 gap-3"
+        className={`${hideMobileEditorTopBar ? 'hidden md:flex' : 'flex'} relative items-center justify-between px-4 sm:px-6 backdrop-blur-md border-b border-kumo-line flex-shrink-0 gap-3`}
         style={{ height: TOPBAR_H, backgroundColor: 'color-mix(in srgb, var(--color-kumo-base) 80%, transparent)' }}
       >
         <TopBarNotice />
@@ -1408,6 +1514,16 @@ export default function GadgetEditor() {
 
         {/* Right: presence, cost, workspace, share, blueprints */}
         <div className="flex items-center gap-1 flex-shrink-0">
+          <WorkshopIconButton
+            className="md:!hidden"
+            onClick={() => setBlueprintModalOpen(true)}
+            disabled={!selectedGadgetStub}
+            title="Blueprints"
+            aria-label="Blueprints"
+          >
+            <Blueprint size={16} />
+          </WorkshopIconButton>
+          <div className="hidden items-center gap-1 md:flex">
           <GadgetPresence
             overseer={overseer.stub}
             authenticatedApi={authenticatedApi}
@@ -1459,16 +1575,18 @@ export default function GadgetEditor() {
               <Trash size={16} />
             </WorkshopIconButton>
           )}
+          </div>
 
           {/* User menu */}
-          <div className="ml-2">
+          <div className="md:ml-2">
             <UserMenu />
           </div>
         </div>
       </div>
 
       {/* ═══ BODY ═════════════════════════════════════════════════════════════ */}
-      <div className="flex flex-1 min-h-0 relative overflow-hidden">
+      <div className="flex flex-1 min-h-0 flex-col relative overflow-hidden">
+        <div className="flex flex-1 min-h-0 relative overflow-hidden">
 
         {isAgentActive && (
           <div
@@ -1483,11 +1601,14 @@ export default function GadgetEditor() {
 
         {/* ── LEFT: Chat pane ──────────────────────────────────────────────────── */}
         <div
-          className={`flex flex-col flex-shrink-0 ${workspaceTransitionClass} ${showFullEditor ? 'border-r border-kumo-line' : ''}`}
+          className={`${isMobileLayout && mobileShowsApp ? 'hidden' : 'flex'} flex-col flex-shrink-0 overflow-hidden ${workspaceTransitionClass} ${!isMobileLayout && showFullEditor ? 'border-r border-kumo-line' : ''}`}
           style={{
-            width: showFullEditor
+            width: isMobileLayout
+              ? mobileShowsApp ? 0 : '100%'
+              : showFullEditor
               ? chatWidth
               : `calc(100% - ${outputRailWidth}px)`,
+            opacity: isMobileLayout && mobileShowsApp ? 0 : 1,
           }}
         >
           {overseer ? (
@@ -1523,6 +1644,16 @@ export default function GadgetEditor() {
                   onSelectedChatHasProposedChangesChange={setSelectedChatHasProposedChanges}
                   onOpenGadget={handleSelectWorkpiece}
                   outputOfWorkpiece={outputOfWorkpiece}
+                  externalMessage={mobilePromptRequest}
+                  onExternalMessageConsumed={handleMobilePromptConsumed}
+                  composerLeadingAction={isMobileLayout && hasAnyApps ? (
+                    <MobileViewMenu
+                      active="conversation"
+                      tabs={rightTabs(selectedGadgetSummary?.output)}
+                      onSelect={handleMobileSurfaceSelect}
+                      onOpenChange={setMobileViewMenuOpen}
+                    />
+                  ) : undefined}
                 />
               </div>
 
@@ -1540,12 +1671,13 @@ export default function GadgetEditor() {
               <div className="w-6 h-6 border-2 border-kumo-brand border-t-transparent rounded-full animate-spin" />
             </div>
           )}
+
         </div>
 
         {/* ── Resize handle ───────────────────────────────────────────────────── */}
         <div
           className={`flex-shrink-0 overflow-visible bg-kumo-line cursor-col-resize relative touch-none ${workspaceTransitionClass}`}
-          style={{ width: showFullEditor ? 1 : 0 }}
+          style={{ width: !isMobileLayout && showFullEditor ? 1 : 0 }}
           onPointerDown={handleResizePointerDown}
           onPointerMove={handleResizePointerMove}
           onPointerUp={handleResizePointerUp}
@@ -1556,18 +1688,20 @@ export default function GadgetEditor() {
 
         {/* ── RIGHT: App / Code / Connections tabs ───────────────────────────── */}
         <div
-          className={`flex flex-shrink-0 min-w-0 overflow-hidden bg-kumo-base ${workspaceTransitionClass}`}
+          className={`${isMobileLayout && !mobileShowsApp ? 'hidden' : 'flex'} flex-shrink-0 min-w-0 overflow-hidden bg-kumo-base ${workspaceTransitionClass}`}
           style={{
-            width: showFullEditor ? `calc(100% - ${chatWidth}px - 1px)` : 0,
-            opacity: showFullEditor ? 1 : 0,
+            width: isMobileLayout
+              ? mobileShowsApp ? '100%' : 0
+              : showFullEditor ? `calc(100% - ${chatWidth}px - 1px)` : 0,
+            opacity: isMobileLayout ? Number(mobileShowsApp) : Number(showFullEditor),
           }}
         >
           <div className="flex flex-col flex-1 min-w-0 overflow-hidden">
           <div
-            className="flex items-center gap-2 border-b border-kumo-line px-3 flex-shrink-0"
+            className="hidden items-center gap-2 border-b border-kumo-line px-3 flex-shrink-0 md:flex"
             style={{ height: TABBAR_H }}
           >
-            <div className="flex min-w-0 flex-1 items-center overflow-hidden">
+            <div className="hidden min-w-0 flex-1 items-center overflow-hidden md:flex">
               {paneShowsActivity ? (
                 <PaneLabel icon={Pulse} title="Activity" />
               ) : visibleGadgets.length > 1 ? (
@@ -1608,34 +1742,40 @@ export default function GadgetEditor() {
               </div>
 
               {!paneShowsActivity && (
-                <GadgetExportMenu
-                  gadget={selectedGadgetStub}
-                  gadgetTitle={selectedGadgetSummary?.title ?? 'Gadget'}
-                  chatId={previewChatId}
-                  disabled={activeTab !== 'app' || previewMode}
-                />
+                <div className="hidden md:block">
+                  <GadgetExportMenu
+                    gadget={selectedGadgetStub}
+                    gadgetTitle={selectedGadgetSummary?.title ?? 'Gadget'}
+                    chatId={previewChatId}
+                    disabled={activeTab !== 'app' || previewMode}
+                  />
+                </div>
               )}
 
               {!paneShowsActivity && (
-                <WorkshopIconButton
-                  aria-label="Enter full screen"
-                  title={activeTab === 'app' && !previewMode
-                    ? 'Full screen'
-                    : `Full screen is available in ${formatOf(selectedGadgetSummary?.output).noun} view`}
-                  onClick={enterGadgetFullscreen}
-                  disabled={activeTab !== 'app' || previewMode}
-                >
-                  <ArrowsOutSimple size={17} />
-                </WorkshopIconButton>
+                <div className="hidden md:block">
+                  <WorkshopIconButton
+                    aria-label="Enter full screen"
+                    title={activeTab === 'app' && !previewMode
+                      ? 'Full screen'
+                      : `Full screen is available in ${formatOf(selectedGadgetSummary?.output).noun} view`}
+                    onClick={enterGadgetFullscreen}
+                    disabled={activeTab !== 'app' || previewMode}
+                  >
+                    <ArrowsOutSimple size={17} />
+                  </WorkshopIconButton>
+                </div>
               )}
 
-              <WorkshopIconButton
-                aria-label={paneShowsActivity ? 'Close activity' : 'Close gadget pane'}
-                title="Close"
-                onClick={closeWorkspacePane}
-              >
-                <X size={16} />
-              </WorkshopIconButton>
+              <div className="hidden md:block">
+                <WorkshopIconButton
+                  aria-label={paneShowsActivity ? 'Close activity' : 'Close gadget pane'}
+                  title="Close"
+                  onClick={closeWorkspacePane}
+                >
+                  <X size={16} />
+                </WorkshopIconButton>
+              </div>
             </div>
           </div>
 
@@ -1706,6 +1846,7 @@ export default function GadgetEditor() {
                   isAgentActive={isAgentActive}
                   isVisible={activeTab === 'code'}
                   onHasCodeChange={setHasCode}
+                  suppressMobileFileButton={mobileViewMenuOpen}
                 />
               ) : (
                 <NoGadgetPlaceholder height={RIGHT_CONTENT_H} />
@@ -1731,6 +1872,39 @@ export default function GadgetEditor() {
 
             </div>
           </div>
+
+          <div
+            className="flex flex-shrink-0 items-center gap-2 border-t border-kumo-line bg-kumo-elevated px-3 md:hidden"
+            style={{ height: MOBILE_PROMPT_BAR_H }}
+          >
+            <MobileViewMenu
+              active={activeTab}
+              tabs={rightTabs(selectedGadgetSummary?.output)}
+              onSelect={handleMobileSurfaceSelect}
+              onOpenChange={setMobileViewMenuOpen}
+            />
+            <form
+              onSubmit={handleMobilePromptSubmit}
+              className="flex h-10 min-w-0 flex-1 items-center gap-1 rounded-xl border border-kumo-line bg-kumo-base pl-3 pr-1"
+            >
+              <input
+                type="text"
+                value={mobilePrompt}
+                onChange={event => setMobilePrompt(event.target.value)}
+                aria-label="Message the conversation"
+                placeholder="Ask for a change…"
+                className="min-w-0 flex-1 bg-transparent text-[14px] text-kumo-default outline-none placeholder:text-kumo-inactive"
+              />
+              <button
+                type="submit"
+                aria-label="Send message and open conversation"
+                disabled={!mobilePrompt.trim()}
+                className="grid h-8 w-8 flex-shrink-0 place-items-center rounded-lg bg-kumo-brand text-white transition-opacity disabled:opacity-35"
+              >
+                <ArrowUp size={16} weight="bold" />
+              </button>
+            </form>
+          </div>
           </div>
         </div>
 
@@ -1748,11 +1922,13 @@ export default function GadgetEditor() {
             onOpenActivity={() => openActivity(pendingActionsCount > 0 ? 'review' : 'history')}
           />
         )}
+        </div>
+
       </div>
 
       {/* ═══ PREVIEW OVERLAY ══════════════════════════════════════════════════ */}
       {previewMode && (
-        <div className="absolute inset-x-0 bottom-0 bg-kumo-base z-10" style={{ top: TOPBAR_H }}>
+        <div className="absolute inset-x-0 bottom-0 bg-kumo-base z-10" style={{ top: visibleTopBarHeight }}>
           {selectedGadgetStub && (
             <GadgetUI
               key={selectedGadgetId}

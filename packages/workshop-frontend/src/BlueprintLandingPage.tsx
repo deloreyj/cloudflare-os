@@ -177,7 +177,12 @@ export default function BlueprintLandingPage({ rpcStub }: Props) {
       },
     })
 
-    authenticatedApi.subscribeConnectedAccounts(subscriber)
+    // Forced auto-provisioned accounts can still satisfy explicit blueprint resources (for
+    // example, the Continente catalog). Include them here even though they stay hidden from
+    // account-management surfaces.
+    authenticatedApi.subscribeConnectedAccounts(subscriber, {
+      includeForcedAutoProvisionedAccounts: true,
+    })
       .then(stub => {
         if (cancelled) {
           stub[Symbol.dispose]()
@@ -199,16 +204,21 @@ export default function BlueprintLandingPage({ rpcStub }: Props) {
     if (!authenticatedApi) return
     setConnectingVendor(vendorId)
     try {
-      const result = await authenticatedApi.connectAccount(vendorId)
-      window.open(result.url, '_blank', 'noopener,noreferrer')
-      toasts.add({ title: 'Complete the account connection in the new tab.', variant: 'success' })
+      const vendor = vendorById.get(vendorId.toLowerCase())
+      if (vendor?.description.autoProvisionsAccount) {
+        await authenticatedApi.provisionAmbientAccount(vendorId)
+      } else {
+        const result = await authenticatedApi.connectAccount(vendorId)
+        window.open(result.url, '_blank', 'noopener,noreferrer')
+        toasts.add({ title: 'Complete the account connection in the new tab.', variant: 'success' })
+      }
     } catch (err) {
       console.error('Failed to initiate connection:', err)
       toasts.add({ title: 'Failed to start connection flow', variant: 'error' })
     } finally {
       setConnectingVendor(null)
     }
-  }, [authenticatedApi, toasts])
+  }, [authenticatedApi, toasts, vendorById])
 
   const handleReconnectAccount = useCallback(async (accountId: number) => {
     if (!authenticatedApi) return

@@ -420,7 +420,12 @@ export default function GatekeeperModal({
         setAccounts(Array.from(accountMap.values()))
       },
     })
-    authenticatedApi.subscribeConnectedAccounts(subscriber)
+    // A forced auto-provisioned account can still expose an explicitly bindable resource (for
+    // example, the Continente catalog). Include those accounts here so their picker entries can
+    // create normal gadget connections even though they remain hidden from account management.
+    authenticatedApi.subscribeConnectedAccounts(subscriber, {
+      includeForcedAutoProvisionedAccounts: true,
+    })
       .then(stub => {
         if (cancelled) {
           stub[Symbol.dispose]()

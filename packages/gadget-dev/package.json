@@ -1,0 +1,17 @@
+{
+  "name": "@gadgets/dev",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "gadget": "./src/cli.mjs"
+  },
+  "scripts": {
+    "build": "node --check src/cli.mjs && node --check src/project.mjs && node --check src/secure-tunnel.mjs",
+    "types:check": "node --check src/cli.mjs && node --check src/project.mjs && node --check src/secure-tunnel.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "ws": "8.21.1"
+  }
+}

@@ -176,6 +176,56 @@ describe('GadgetUI RPC recovery', () => {
     return child
   }
 
+  it('allows user-approved geolocation in gadget iframes', async () => {
+    const gadget = fakeGadget('location', 'document.body.textContent = "location"')
+    await act(async () => {
+      root.render(<GadgetUI gadget={gadget.stub} height="100px" />)
+    })
+    await vi.waitFor(() => expect(container.querySelector('iframe')).not.toBeNull())
+    expect(container.querySelector('iframe')?.getAttribute('allow')).toBe('geolocation')
+  })
+
+  it('proxies a gadget geolocation request through the host page', async () => {
+    const previousGeolocation = Object.getOwnPropertyDescriptor(navigator, 'geolocation')
+    const getCurrentPosition = vi.fn<(success: PositionCallback) => void>((success) => success({
+      coords: { latitude: 38.7, longitude: -9.3, accuracy: 25 },
+      timestamp: 123,
+    } as GeolocationPosition))
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: { getCurrentPosition },
+    })
+    const gadget = fakeGadget('location', 'document.body.textContent = "location"')
+    await act(async () => {
+      root.render(<GadgetUI gadget={gadget.stub} height="100px" />)
+    })
+    await vi.waitFor(() => expect(container.querySelector('iframe')).not.toBeNull())
+    const iframe = container.querySelector('iframe')!
+    const postMessage = vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation(() => {})
+
+    try {
+      window.dispatchEvent(new MessageEvent('message', {
+        data: { type: 'geolocation-request', requestId: 'request-1', options: {} },
+        origin: 'null',
+        source: iframe.contentWindow,
+      }))
+      await vi.waitFor(() => expect(getCurrentPosition).toHaveBeenCalledOnce())
+      expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'geolocation-result',
+        requestId: 'request-1',
+        ok: true,
+        coords: expect.objectContaining({ latitude: 38.7, longitude: -9.3 }),
+      }), '*')
+    } finally {
+      postMessage.mockRestore()
+      if (previousGeolocation) {
+        Object.defineProperty(navigator, 'geolocation', previousGeolocation)
+      } else {
+        Reflect.deleteProperty(navigator, 'geolocation')
+      }
+    }
+  })
+
   it('keeps the iframe while redirecting calls to the replacement gadget client', async () => {
     const first = fakeGadget('first', 'document.body.textContent = "first"')
     await act(async () => {

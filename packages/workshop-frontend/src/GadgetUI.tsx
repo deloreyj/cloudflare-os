@@ -81,6 +81,37 @@ window.addEventListener('click', (event) => {
   anchor.setAttribute('rel', Array.from(rel).join(' '));
 }, true);
 
+// Sandboxed srcDoc frames have an opaque origin, so browsers do not expose Geolocation directly
+// even when the user would otherwise grant it. Proxy explicit requests through the trusted host;
+// the browser still owns the permission prompt and the Gadget only receives the resulting fix.
+const geolocationRequests = new Map();
+globalThis.gadgetGeolocation = {
+  getCurrentPosition(success, error, options = {}) {
+    const requestId = crypto.randomUUID();
+    geolocationRequests.set(requestId, { success, error });
+    window.parent.postMessage({
+      type: 'geolocation-request',
+      requestId,
+      options: {
+        enableHighAccuracy: options.enableHighAccuracy === true,
+        timeout: options.timeout,
+        maximumAge: options.maximumAge,
+      },
+    }, '*');
+  },
+};
+window.addEventListener('message', (event) => {
+  if (event.source !== window.parent || event.data?.type !== 'geolocation-result') return;
+  const pending = geolocationRequests.get(event.data.requestId);
+  if (!pending) return;
+  geolocationRequests.delete(event.data.requestId);
+  if (event.data.ok) {
+    pending.success({ coords: event.data.coords, timestamp: event.data.timestamp });
+  } else {
+    pending.error?.({ code: event.data.code, message: event.data.message });
+  }
+});
+
 // Capture unhandled exceptions and promise rejections.
 window.addEventListener('error', (event) => {
   window.parent.postMessage({
@@ -382,6 +413,41 @@ function GadgetUISession({ gadget, height, reloadTrigger, isVisible = true, chat
         })
       } else if (event.data?.type === 'escape') {
         onIframeEscapeRef.current?.()
+      } else if (event.data?.type === 'geolocation-request' &&
+          typeof event.data.requestId === 'string') {
+        const source = iframeRef.current?.contentWindow
+        const requestId = event.data.requestId.slice(0, 100)
+        const requestedTimeout = Number(event.data.options?.timeout)
+        const requestedMaximumAge = Number(event.data.options?.maximumAge)
+        navigator.geolocation.getCurrentPosition(position => {
+          source?.postMessage({
+            type: 'geolocation-result',
+            requestId,
+            ok: true,
+            coords: {
+              latitude: position.coords.latitude,
+              longitude: position.coords.longitude,
+              accuracy: position.coords.accuracy,
+            },
+            timestamp: position.timestamp,
+          }, '*')
+        }, geolocationError => {
+          source?.postMessage({
+            type: 'geolocation-result',
+            requestId,
+            ok: false,
+            code: geolocationError.code,
+            message: geolocationError.message,
+          }, '*')
+        }, {
+          enableHighAccuracy: event.data.options?.enableHighAccuracy === true,
+          timeout: Number.isFinite(requestedTimeout)
+            ? Math.min(30_000, Math.max(0, requestedTimeout))
+            : 10_000,
+          maximumAge: Number.isFinite(requestedMaximumAge)
+            ? Math.min(600_000, Math.max(0, requestedMaximumAge))
+            : 300_000,
+        })
       }
     }
 
@@ -497,6 +563,7 @@ function GadgetUISession({ gadget, height, reloadTrigger, isVisible = true, chat
           height: '100%',
           border: 'none'
         }}
+        allow="geolocation"
         sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
         title="Gadget UI"
       />

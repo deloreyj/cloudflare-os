@@ -259,6 +259,9 @@ export default function GatekeeperModal({
     () => allConnections.find(connection => connection.id === selectedConnectionId) ?? null,
     [allConnections, selectedConnectionId],
   )
+  const selectedVendor = selectedConnection?.vendorId
+    ? vendors.find(vendor => vendor.id === selectedConnection.vendorId) ?? null
+    : null
 
   // Pre-seed the selection for the agent requestConnection accept flow. Runs once per open after
   // vendors load and nothing is selected yet.
@@ -599,9 +602,14 @@ export default function GatekeeperModal({
   const handleConnectAccount = async (vendorId: string, resourceUrlPatterns?: string[]) => {
     setConnectingVendor(vendorId)
     try {
-      const result = await authenticatedApi.connectAccount(vendorId, resourceUrlPatterns)
-      window.open(result.url, '_blank', 'noopener,noreferrer')
-      toasts.add({ title: 'Complete the account connection in the new tab.', variant: 'success' })
+      const vendor = vendors.find(candidate => candidate.id === vendorId)
+      if (vendor?.description.autoProvisionsAccount) {
+        await authenticatedApi.provisionAmbientAccount(vendorId)
+      } else {
+        const result = await authenticatedApi.connectAccount(vendorId, resourceUrlPatterns)
+        window.open(result.url, '_blank', 'noopener,noreferrer')
+        toasts.add({ title: 'Complete the account connection in the new tab.', variant: 'success' })
+      }
     } catch (error) {
       console.error('Failed to initiate connection:', error)
       reportIssue('gatekeeper.connect-start', error, { gatekeeperVendorId: vendorId })
@@ -839,6 +847,7 @@ export default function GatekeeperModal({
                     reconnectingAccountId={reconnectingAccountId}
                     requiredResourceUrlPatterns={requiredResourceUrlPatterns(selectedConnection)}
                     grantingAccountId={grantingAccountId}
+                    autoProvisionsAccount={selectedVendor?.description.autoProvisionsAccount}
                     onSelect={setSelectedAccountId}
                     onConnect={() => {
                       if (!selectedConnection.vendorId) return

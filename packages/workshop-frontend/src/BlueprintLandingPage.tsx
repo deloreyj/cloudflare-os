@@ -1667,6 +1667,7 @@ function BlueprintGatekeeperBindingField({
         resourceTitle={resource.title}
         connecting={connectingVendor === binding.gatekeeperName}
         reconnectingAccountId={reconnectingAccountId}
+        autoProvisionsAccount={vendor.description.autoProvisionsAccount}
         onSelect={(id) => onChange({ accountId: id } as any)}
         onConnect={() => onConnectAccount(binding.gatekeeperName)}
         onReconnect={onReconnectAccount}

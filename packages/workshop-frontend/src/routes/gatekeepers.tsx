@@ -25,6 +25,10 @@ import { GatekeeperVendorInfo } from '@gadgets/workshop-shared/api'
 import { useDocumentTitle } from '../useDocumentTitle'
 import { useSiteName } from '../ServerConfigContext'
 import { AccountsSubscriberAdapter } from '../accountsSubscriber'
+import {
+  availableGatekeeperVendors,
+  isAddableGatekeeper,
+} from '../gatekeeperAvailability'
 
 export const Route = createFileRoute('/gatekeepers')({
   component: ConnectorsPage,
@@ -672,14 +676,10 @@ function ConnectorsPage() {
     })
   }, [accounts, vendors, searchLower])
 
-  // Connectable vendors = OAuth/resource gatekeepers plus opt-in ambient ones, rendered identically.
-  // An ambient vendor is recognized by `description.autoProvisionsAccount`, which routes the connect
-  // action to a direct (no-OAuth) add instead.
+  // Connectable vendors = OAuth/resource gatekeepers plus ambient vendors this user may opt into.
+  // The addable list is authoritative for ambient vendors, including which connect action to use.
   const availableVendors = useMemo<VendorEntry[]>(
-    () => [
-      ...vendors,
-      ...addable,
-    ],
+    () => availableGatekeeperVendors(vendors, addable),
     [vendors, addable],
   )
 
@@ -712,7 +712,7 @@ function ConnectorsPage() {
 
   // True when the connect modal targets an ambient gatekeeper (added directly, no OAuth flow).
   const isTargetAmbient =
-    modalTarget?.kind === 'connect' && !!activeVendor?.description.autoProvisionsAccount
+    modalTarget?.kind === 'connect' && isAddableGatekeeper(addable, modalTarget.vendorId)
 
   const sectionGridClass =
     view === 'list' ? 'flex flex-col gap-0.5' : 'grid gap-3 sm:grid-cols-2'

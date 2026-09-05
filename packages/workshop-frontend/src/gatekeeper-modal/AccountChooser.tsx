@@ -36,6 +36,7 @@ export function AccountChooser({
   reconnectingAccountId,
   requiredResourceUrlPatterns,
   grantingAccountId = null,
+  autoProvisionsAccount = false,
   onSelect,
   onConnect,
   onReconnect,
@@ -50,6 +51,7 @@ export function AccountChooser({
   reconnectingAccountId: number | null
   requiredResourceUrlPatterns?: string[]
   grantingAccountId?: number | null
+  autoProvisionsAccount?: boolean
   onSelect: (id: number) => void
   onConnect: () => void
   onReconnect: (id: number) => void
@@ -111,7 +113,7 @@ export function AccountChooser({
                   </p>
                 </div>
               </button>
-              {expired ? (
+              {expired && !autoProvisionsAccount ? (
                 <button
                   type="button"
                   onClick={() => onReconnect(account.id)}
@@ -135,7 +137,8 @@ export function AccountChooser({
           )
         })}
 
-        {(!isEmailMailbox || accounts.length === 0) && (
+        {(!isEmailMailbox || accounts.length === 0) &&
+          (!autoProvisionsAccount || accounts.length === 0) && (
           <button
             type="button"
             onClick={onConnect}
@@ -149,6 +152,8 @@ export function AccountChooser({
             )}
             {isEmailMailbox
               ? 'Enable Email mailboxes'
+              : autoProvisionsAccount
+              ? `Enable ${vendorName}`
               : accounts.length === 0 ? `Connect ${vendorName}` : `Use another ${vendorName} account`}
           </button>
         )}

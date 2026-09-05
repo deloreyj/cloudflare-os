@@ -2,7 +2,11 @@ import type { ApprovalQueue } from "@gadgets/workshop-shared/gatekeeper";
 import { describe, expect, it, vi } from "vitest";
 import { ContinenteApi } from "../src/continente-api.js";
 import { findAccountIdentity } from "../src/account-identity.js";
-import { ContinenteProductImpl, ContinenteSessionImpl } from "../src/continente.js";
+import {
+  beginContinenteLogin,
+  ContinenteProductImpl,
+  ContinenteSessionImpl,
+} from "../src/continente.js";
 
 const SEARCH_HTML = `
   <div data-gtm-results="2"></div>
@@ -76,6 +80,17 @@ describe("Continente account identity", () => {
 
   it("does not treat an unrelated generic id as an account identity", () => {
     expect(findAccountIdentity({ product: { id: "6879912" } })).toBeUndefined();
+  });
+});
+
+describe("Continente account login", () => {
+  it("starts a new login relay when an existing account is re-authenticated", async () => {
+    let beginLogin = vi.fn(() => "login-nonce");
+
+    await expect(beginContinenteLogin({ beginLogin }, "account-id")).resolves.toEqual({
+      url: "/gatekeeper/continente/login?account=account-id&nonce=login-nonce",
+    });
+    expect(beginLogin).toHaveBeenCalledOnce();
   });
 });
 

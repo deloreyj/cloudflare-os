@@ -5,6 +5,7 @@ import {
   WorkerEntrypoint,
 } from "cloudflare:workers";
 import { skipRpcValidation, validateRpc } from "capnweb-validate";
+import { createLogger } from "@gadgets/backend-utils/logger";
 import type {
   AccountDescription,
   ActionKind,
@@ -57,6 +58,14 @@ import CART_CONFIGURATOR_HTML from "./generated/cart-configurator.txt";
 import TYPES_CODE from "./types.txt";
 
 const CONTINENTE_ICON = { url: "https://www.continente.pt/favicon.ico" };
+type ContinenteLogFields = {
+  vendorId: string;
+  event: string;
+};
+const logger = createLogger<ContinenteLogFields>({
+  component: "gatekeeper.continente",
+  vendorId: "continente",
+});
 const CONTINENTE_RESOURCE: SupportedResource = {
   urlPattern: "https://www.continente.pt/",
   title: "Continente",
@@ -139,6 +148,16 @@ type PendingCartAction = {
   store: ContinenteStoreSelection;
   lines: ContinenteCartLine[];
 };
+
+/** Starts a one-time Continente login relay for an existing Workshop account capability. */
+export async function beginContinenteLogin(
+  account: Pick<DurableObjectStub<ContinenteUserAccount>, "beginLogin">,
+  accountId: string,
+): Promise<{ url: string }> {
+  let nonce = await account.beginLogin();
+  let query = new URLSearchParams({ account: accountId, nonce });
+  return { url: `/gatekeeper/continente/login?${query}` };
+}
 
 interface ContinenteVerifierApi extends GatekeeperUserVerifier {
   hasAccountAccess(accountFingerprint: string): Promise<boolean>;
@@ -658,17 +677,17 @@ export class ContinenteGatekeeper
   async removeObserver(_id: string): Promise<void> {}
 
   /** Rejects action application because the catalog is read-only. */
-  applyAction(_action: number): Promise<void> {
+  async applyAction(_action: number): Promise<void> {
     throw new Error("Continente is read-only and implements no actions.");
   }
 
   /** Rejects action rejection because the catalog submits no actions. */
-  rejectAction(_action: number): Promise<void> {
+  async rejectAction(_action: number): Promise<void> {
     throw new Error("Continente is read-only and implements no actions.");
   }
 
   /** Rejects action reversion because the catalog submits no actions. */
-  revertAction(
+  async revertAction(
     _action: number,
   ): Promise<void | { message?: string; canRetry?: boolean; restart?: boolean }> {
     throw new Error("Continente is read-only and implements no actions.");
@@ -692,7 +711,6 @@ export class ContinenteAccount
       displayName: "Continente",
       avatar: CONTINENTE_ICON,
       singleton: { tsType: "ContinenteCatalog" },
-      providesUi: { title: "Continente", icon: CONTINENTE_ICON },
     };
   }
 
@@ -764,9 +782,9 @@ export class ContinenteAccount
     await this.#userAccount().disconnect();
   }
 
-  /** Rejects reconnect because Continente has no credentials. */
-  reconnect(): Promise<{ url: string }> {
-    throw new Error("Continente has no connect flow.");
+  /** Re-authenticates the private storefront session attached to this account capability. */
+  async reconnect(): Promise<{ url: string }> {
+    return beginContinenteLogin(this.#userAccount(), this.ctx.props.accountId);
   }
 
   /** Returns no authentication identity. */
@@ -813,9 +831,7 @@ class ContinenteAccountManagementUI extends RpcTarget {
 
   /** Starts a server-validated login relay for this account. */
   async beginLogin(): Promise<{ url: string }> {
-    let nonce = await this.#account.beginLogin();
-    let query = new URLSearchParams({ account: this.#accountId, nonce });
-    return { url: `/gatekeeper/continente/login?${query}` };
+    return beginContinenteLogin(this.#account, this.#accountId);
   }
 
   /** Disconnects the private Continente storefront session. */
@@ -843,9 +859,7 @@ class ContinenteCartConfiguratorUI extends RpcTarget {
 
   /** Starts a server-validated login relay for this account. */
   async beginLogin(): Promise<{ url: string }> {
-    let nonce = await this.#account.beginLogin();
-    let query = new URLSearchParams({ account: this.#accountId, nonce });
-    return { url: `/gatekeeper/continente/login?${query}` };
+    return beginContinenteLogin(this.#account, this.#accountId);
   }
 
   /** Disconnects the private Continente storefront session. */
@@ -910,6 +924,10 @@ export class GatekeeperVendor extends WorkerEntrypoint<Cloudflare.Env> {
         await account.acceptLogin(nonce, result.authorizationCode, result.codeVerifier);
         return new Response(null, { status: 204 });
       } catch (caught) {
+        logger.error("Continente login exchange failed", {
+          event: "login.exchange.failed",
+          error: caught,
+        });
         let message = caught instanceof Error ? caught.message : "Continente login failed.";
         return new Response(message, { status: 400 });
       }
@@ -955,7 +973,7 @@ export class GatekeeperVendor extends WorkerEntrypoint<Cloudflare.Env> {
   }
 
   /** Rejects interactive connection because Continente needs no credentials. */
-  connectAccount(
+  async connectAccount(
     _callback: Fetcher<GatekeeperConnectCallback>,
     _options?: GatekeeperConnectOptions,
   ): Promise<{ url: string }> {

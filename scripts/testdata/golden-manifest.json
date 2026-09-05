@@ -711,6 +711,46 @@
         "BASE_URL": "$PUBLIC_BASE_URL/gatekeeper/notion"
       }
     },
+    "gatekeeper-revolution-food": {
+      "bindings": [],
+      "compatibilityDate": "2026-02-02",
+      "compatibilityFlags": [
+        "allow_irrevocable_stub_storage"
+      ],
+      "inputs": [],
+      "installable": true,
+      "kind": "gatekeeper",
+      "mainModule": "revolution.js",
+      "migrations": [
+        {
+          "new_sqlite_classes": [
+            "RevolutionGatekeeper",
+            "RevolutionMenuCache"
+          ],
+          "tag": "v0"
+        }
+      ],
+      "modules": [
+        {
+          "name": "revolution.js",
+          "r2Key": "blobs/modules/409f4c996e1edaab1d52aa5fe3d36bbb1c332c7b81b25d8b73967e41f5fb8e7b",
+          "sha256": "409f4c996e1edaab1d52aa5fe3d36bbb1c332c7b81b25d8b73967e41f5fb8e7b",
+          "size": 68,
+          "type": "esm"
+        }
+      ],
+      "observability": {
+        "enabled": true,
+        "head_sampling_rate": 1,
+        "logs": {
+          "invocation_logs": false
+        }
+      },
+      "shortName": "revolution-food",
+      "vars": {
+        "BASE_URL": "$PUBLIC_BASE_URL/gatekeeper/revolution-food"
+      }
+    },
     "gatekeeper-scheduler": {
       "bindings": [],
       "compatibilityDate": "2026-02-02",

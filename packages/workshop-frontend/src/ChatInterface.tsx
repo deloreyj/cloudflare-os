@@ -2414,6 +2414,8 @@ interface ChatInterfaceProps {
   sidebarWidth?: number;
   onSidebarResize?: (width: number) => void;
   renderExtraTab?: () => React.ReactNode;
+  composerNavigation?: ReactNode;
+  composerWorkspaceActions?: ReactNode;
   onHasAnyCodeChange?: (hasAnyCode: boolean) => void;
   // The workpieces the selected chat proposes changes to (empty when none is selected or it
   // proposes nothing); see AiChatMetadata.proposedChangeWorkpieces.
@@ -2607,6 +2609,8 @@ function ChatInterface({
   sidebarWidth = 280,
   onSidebarResize,
   renderExtraTab,
+  composerNavigation,
+  composerWorkspaceActions,
   onHasAnyCodeChange,
   onSelectedChatProposedChangesChange,
   constrainChatWidth,
@@ -5254,6 +5258,8 @@ function ChatInterface({
         <div className={useConstrainedChatWidth ? "mx-auto w-full max-w-[920px]" : ""}>
           {/* Attachments and pending resource operations belong to this workspace's composer. */}
           <ChatComposer
+            navigation={composerNavigation}
+            workspaceActions={composerWorkspaceActions}
             key={workspaceId}
             createCapsuleGatekeeper={(accountId, url) =>
               overseer.newGatekeeper(accountId, url)
@@ -6225,6 +6231,8 @@ function ChatInterface({
                 <div className={useConstrainedChatWidth ? "mx-auto w-full max-w-[920px]" : ""}>
                   {/* Remount all transient composer state when the conversation changes. */}
                   <ChatComposer
+            navigation={composerNavigation}
+            workspaceActions={composerWorkspaceActions}
                     key={`${workspaceId}:${selectedChatId}`}
                     chatKey={selectedChatId}
                     createCapsuleGatekeeper={(accountId, url) =>

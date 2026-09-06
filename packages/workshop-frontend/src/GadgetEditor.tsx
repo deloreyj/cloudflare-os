@@ -1399,7 +1399,97 @@ export default function GadgetEditor() {
   }
 
   const mobilePreviewActive = showFullEditor && !paneShowsActivity && activeTab === 'app'
-  const mobileViewLabel = !showFullEditor ? 'Chat' : paneShowsActivity ? 'Activity' : rightTabs(selectedGadgetSummary?.output).find(tab => tab.value === activeTab)?.label
+
+  const mobileViewSwitcher = (
+    <DropdownMenu>
+          <DropdownMenu.Trigger
+            render={
+              <button
+                type="button"
+                ref={mobileMenuButtonRef}
+                aria-label="Choose workspace view"
+                className="relative flex h-11 shrink-0 items-center justify-center gap-2 rounded-lg px-2 text-kumo-subtle hover:bg-kumo-tint"
+              >
+                <SquaresFour size={22} />
+                {pendingActionCount > 0 && <span className="absolute right-1 top-1 h-2 w-2 rounded-full bg-kumo-brand" />}
+              </button>
+            }
+          />
+          <DropdownMenu.Content side="top" sideOffset={8} collisionPadding={12} className={MENU_CONTENT} style={MENU_POSITIONER_STYLE}>
+            {[{ value: 'chat' as const, label: 'Chat' }, ...rightTabs(selectedGadgetSummary?.output), { value: 'activity' as const, label: pendingActionCount > 0 ? `Activity (${pendingActionCount})` : 'Activity' }].map(tab => (
+              <DropdownMenu.Item
+                key={tab.value}
+                disabled={tab.value !== 'chat' && tab.value !== 'activity' && !selectedGadgetStub}
+                onClick={() => {
+                  if (tab.value === 'chat') setWorkspaceVisibility('closed')
+                  else if (tab.value === 'activity') openActivity(pendingActionCount > 0 ? 'review' : 'history')
+                  else openMobilePane(tab.value)
+                }}
+                className={`${MENU_ITEM} !min-h-11`}
+              >
+                <span className="flex-1">{tab.label}</span>
+                {((tab.value === 'chat' && !showFullEditor) || (tab.value === 'activity' && paneShowsActivity) || (showFullEditor && !paneShowsActivity && tab.value === activeTab)) && <Check size={16} className="ml-3 text-kumo-brand" />}
+              </DropdownMenu.Item>
+            ))}
+            {visibleGadgets.length > 1 && <DropdownMenu.Separator />}
+            {visibleGadgets.length > 1 && visibleGadgets.map(workpiece => (
+              <DropdownMenu.Item
+                key={workpiece.id}
+                onClick={() => handleSelectWorkpiece(workpiece.id)}
+                className={`${MENU_ITEM} !min-h-11`}
+              >
+                {workpiece.title}
+              </DropdownMenu.Item>
+            ))}
+          </DropdownMenu.Content>
+        </DropdownMenu>
+  )
+  const mobileWorkspaceActionItems = (<>
+            <DropdownMenu.Item onClick={() => setIsEditingTitle(true)} className={`${MENU_ITEM} !min-h-11`}>
+              Rename workspace
+            </DropdownMenu.Item>
+            <DropdownMenu.Item onClick={() => setShareModalOpen(true)} className={`${MENU_ITEM} !min-h-11`}>
+              Share workspace
+            </DropdownMenu.Item>
+            <DropdownMenu.Item
+              disabled={!selectedGadgetStub}
+              onClick={() => setBlueprintModalOpen(true)}
+              className={`${MENU_ITEM} !min-h-11`}
+            >
+              Blueprints
+            </DropdownMenu.Item>
+            <DropdownMenu.Item
+              disabled={!mobilePreviewActive}
+              onClick={enterGadgetFullscreen}
+              className={`${MENU_ITEM} !min-h-11`}
+            >
+              Full-screen preview
+            </DropdownMenu.Item>
+            {!metadata.owner && (
+              <>
+                <DropdownMenu.Separator />
+                <DropdownMenu.Item
+                  variant="danger"
+                  onClick={() => setDeleteDialogOpen(true)}
+                  className={`${MENU_ITEM_DANGER} !min-h-11`}
+                >
+                  Delete workspace
+                </DropdownMenu.Item>
+              </>
+            )}
+  </>)
+  const mobileWorkspaceActions = (
+    <DropdownMenu>
+          <DropdownMenu.Trigger render={
+            <button type="button" aria-label="Workspace actions" className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-kumo-subtle hover:bg-kumo-tint">
+              <DotsThree size={22} weight="bold" />
+            </button>
+          } />
+          <DropdownMenu.Content side="top" sideOffset={8} collisionPadding={12} className={MENU_CONTENT} style={MENU_POSITIONER_STYLE}>
+            {mobileWorkspaceActionItems}
+          </DropdownMenu.Content>
+        </DropdownMenu>
+  )
 
   // ── always render the full two-pane edit layout; preview overlays on top ──────
   return (
@@ -1540,50 +1630,9 @@ export default function GadgetEditor() {
         </div>
       </div>
 
-      <nav aria-label="Workspace navigation" className="order-last flex min-h-16 shrink-0 items-center gap-2 border-t border-kumo-line bg-kumo-base px-3 py-2 md:hidden">
-        <DropdownMenu>
-          <DropdownMenu.Trigger
-            render={
-              <button
-                type="button"
-                ref={mobileMenuButtonRef}
-                aria-label="Choose workspace view"
-                className="relative flex h-11 shrink-0 items-center justify-center gap-2 rounded-lg px-2 text-kumo-subtle hover:bg-kumo-tint"
-              >
-                <SquaresFour size={22} />
-                {!showFullEditor && <span className="text-sm">{mobileViewLabel}</span>}
-                {pendingActionCount > 0 && <span className="absolute right-1 top-1 h-2 w-2 rounded-full bg-kumo-brand" />}
-              </button>
-            }
-          />
-          <DropdownMenu.Content side="top" sideOffset={8} collisionPadding={12} className={MENU_CONTENT} style={MENU_POSITIONER_STYLE}>
-            {[{ value: 'chat' as const, label: 'Chat' }, ...rightTabs(selectedGadgetSummary?.output), { value: 'activity' as const, label: pendingActionCount > 0 ? `Activity (${pendingActionCount})` : 'Activity' }].map(tab => (
-              <DropdownMenu.Item
-                key={tab.value}
-                disabled={tab.value !== 'chat' && tab.value !== 'activity' && !selectedGadgetStub}
-                onClick={() => {
-                  if (tab.value === 'chat') setWorkspaceVisibility('closed')
-                  else if (tab.value === 'activity') openActivity(pendingActionCount > 0 ? 'review' : 'history')
-                  else openMobilePane(tab.value)
-                }}
-                className={`${MENU_ITEM} !min-h-11`}
-              >
-                <span className="flex-1">{tab.label}</span>
-                {((tab.value === 'chat' && !showFullEditor) || (tab.value === 'activity' && paneShowsActivity) || (showFullEditor && !paneShowsActivity && tab.value === activeTab)) && <Check size={16} className="ml-3 text-kumo-brand" />}
-              </DropdownMenu.Item>
-            ))}
-            {visibleGadgets.length > 1 && <DropdownMenu.Separator />}
-            {visibleGadgets.length > 1 && visibleGadgets.map(workpiece => (
-              <DropdownMenu.Item
-                key={workpiece.id}
-                onClick={() => handleSelectWorkpiece(workpiece.id)}
-                className={`${MENU_ITEM} !min-h-11`}
-              >
-                {workpiece.title}
-              </DropdownMenu.Item>
-            ))}
-          </DropdownMenu.Content>
-        </DropdownMenu>
+      {showFullEditor && (
+      <nav aria-label="Workspace navigation" className="order-last flex h-[52px] shrink-0 items-center gap-2 border-t border-kumo-line bg-kumo-base px-2 py-1 md:hidden">
+        {mobileViewSwitcher}
         {showFullEditor && (
           <form
             className="flex h-11 min-w-0 flex-1 items-center gap-1 rounded-xl border border-kumo-line bg-kumo-base pl-3 pr-1"
@@ -1608,48 +1657,9 @@ export default function GadgetEditor() {
             </WorkshopIconButton>
           </form>
         )}
-        <DropdownMenu>
-          <DropdownMenu.Trigger render={
-            <button type="button" aria-label="Workspace actions" className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-kumo-subtle hover:bg-kumo-tint">
-              <DotsThree size={22} weight="bold" />
-            </button>
-          } />
-          <DropdownMenu.Content side="top" sideOffset={8} collisionPadding={12} className={MENU_CONTENT} style={MENU_POSITIONER_STYLE}>
-            <DropdownMenu.Item onClick={() => setIsEditingTitle(true)} className={`${MENU_ITEM} !min-h-11`}>
-              Rename workspace
-            </DropdownMenu.Item>
-            <DropdownMenu.Item onClick={() => setShareModalOpen(true)} className={`${MENU_ITEM} !min-h-11`}>
-              Share workspace
-            </DropdownMenu.Item>
-            <DropdownMenu.Item
-              disabled={!selectedGadgetStub}
-              onClick={() => setBlueprintModalOpen(true)}
-              className={`${MENU_ITEM} !min-h-11`}
-            >
-              Blueprints
-            </DropdownMenu.Item>
-            <DropdownMenu.Item
-              disabled={!mobilePreviewActive}
-              onClick={enterGadgetFullscreen}
-              className={`${MENU_ITEM} !min-h-11`}
-            >
-              Full-screen preview
-            </DropdownMenu.Item>
-            {!metadata.owner && (
-              <>
-                <DropdownMenu.Separator />
-                <DropdownMenu.Item
-                  variant="danger"
-                  onClick={() => setDeleteDialogOpen(true)}
-                  className={`${MENU_ITEM_DANGER} !min-h-11`}
-                >
-                  Delete workspace
-                </DropdownMenu.Item>
-              </>
-            )}
-          </DropdownMenu.Content>
-        </DropdownMenu>
+        {mobileWorkspaceActions}
       </nav>
+      )}
 
       {/* ═══ BODY ═════════════════════════════════════════════════════════════ */}
       <div className="flex flex-1 min-h-0 relative overflow-hidden">
@@ -1678,6 +1688,8 @@ export default function GadgetEditor() {
             <div className="flex-1 min-h-0 relative">
               <div className={layoutModeReady ? 'h-full' : 'h-full invisible'}>
                 <ChatInterface
+                  composerNavigation={!showFullEditor ? <div className="flex shrink-0 items-center md:hidden">{mobileViewSwitcher}</div> : undefined}
+                  composerWorkspaceActions={!showFullEditor ? <div className="md:hidden"><DropdownMenu.Separator />{mobileWorkspaceActionItems}</div> : undefined}
                   key={id}
                   workspaceId={id}
                   overseer={overseer.stub}

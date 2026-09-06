@@ -98,6 +98,8 @@ export const ChatComposer = ({
   seedNonce,
   draftStorageKey,
   draftUpdateBanner,
+  navigation,
+  workspaceActions,
   blockedReason,
   chatKey,
   onStop,
@@ -148,6 +150,10 @@ export const ChatComposer = ({
   /** Optional label for the attach menu item. */
   attachLabel?: string;
   draftUpdateBanner?: ReactNode;
+  /** Workspace navigation rendered inside the composer toolbar on mobile. */
+  navigation?: ReactNode;
+  /** Optional workspace actions sharing the composer options menu. */
+  workspaceActions?: ReactNode;
   /** When set, the composer is disabled and shows this message — the user must resolve something
    * (e.g. accept/deny a pending connection request) before they can type or send. */
   blockedReason?: string;
@@ -900,6 +906,7 @@ export const ChatComposer = ({
         {/* Footer row: connection/options left, model + send right */}
         <div className="flex items-center justify-between gap-1.5 px-3 pb-1.5">
           <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+            {navigation}
             <ComposerAddMenu
               anchorRef={promptCardRef}
               catalogVersion={catalogVersion}
@@ -912,7 +919,7 @@ export const ChatComposer = ({
               onAddConnection={handleAttachOpen}
               onSelectSkill={selectSkillFromAddMenu}
             />
-            {(canChooseFormat || onToggleThinkingTraces) && <DropdownMenu>
+            {(canChooseFormat || onToggleThinkingTraces || workspaceActions) && <DropdownMenu>
               <DropdownMenu.Trigger
                 render={
                   <button
@@ -946,6 +953,7 @@ export const ChatComposer = ({
                     </span>
                   </DropdownMenu.Item>
                 )}
+                {workspaceActions}
               </DropdownMenu.Content>
             </DropdownMenu>}
           </div>

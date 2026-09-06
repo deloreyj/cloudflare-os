@@ -21,11 +21,10 @@ export const clientConfig = {
   build: {
     ...sharedBuild,
     cssCodeSplit: false,
-    lib: {
-      entry: resolve(root, "src/client/main.tsx"),
-      formats: ["es"],
-    },
     rollupOptions: {
+      // The client is an executable app, not a published library. App mode allows
+      // full minification and tree-shaking of entry exports before uploading it.
+      input: resolve(root, "src/client/main.tsx"),
       output: {
         entryFileNames: "client.js",
         inlineDynamicImports: true,

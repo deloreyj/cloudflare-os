@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const packageDirectory = resolve(fileURLToPath(import.meta.url), "..");
 for (let mode of ["account", "cart"]) {
-  execFileSync("pnpm", ["exec", "vite", "build", "-c", "vite.config.ts", "--mode", mode], {
+  execFileSync("pnpm", ["exec", "vite", "build", "-c", "vite.app.config.ts", "--mode", mode], {
     cwd: packageDirectory,
     stdio: "inherit",
   });

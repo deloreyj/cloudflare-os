@@ -58,6 +58,14 @@ page uses the existing capability-based Workshop API and bridges only Gadget sou
 console events to the local process. Callback URLs are restricted to `localhost` and
 `127.0.0.1`.
 
+## Git-backed Workshop synchronization
+
+Local file writes now use a dedicated human-only chat named “Local Gadget development”. The bridge
+submits changes pinned to the last fetched commit and accepts them through the standard Workshop
+merge API. It stops on a stale merge or an uncertain write instead of automatically recomposing
+and retrying. Review that chat before reconnecting after a failure. Remote committed changes
+continue to flow back to the CLI through the workpiece subscription.
+
 ## Current boundaries
 
 - Keep the paired browser page open while `gadget dev` is running.

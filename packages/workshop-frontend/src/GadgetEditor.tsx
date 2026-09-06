@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback, useMemo, useRef, type FormEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { useLocalDevSession } from './useLocalDevSession'
+import { useState, useEffect, useCallback, useMemo, useRef, type PointerEvent as ReactPointerEvent } from 'react'
 import { useParams, useNavigate, useSearch, Link } from '@tanstack/react-router'
 import { DropdownMenu, useKumoToastManager } from '@cloudflare/kumo'
 import {
@@ -10,13 +11,15 @@ import {
   Blueprint,
   Trash,
   ArrowsOutSimple,
-  ArrowUp,
   SquaresFour,
+  DotsThree,
+  ArrowUp,
   Pulse,
   type Icon,
 } from '@phosphor-icons/react'
 import { RpcStub, RpcTarget } from 'capnweb'
 import { useAuthenticatedApi } from './AuthContext'
+import { useConnectionLost } from './RpcContext'
 import UserMenu from './components/UserMenu'
 import SiteLogo from './components/SiteLogo'
 
@@ -25,7 +28,6 @@ import {
   AiChatAuthorInfo,
   ConsoleLogSubscriber,
   ConsoleLogEvent,
-  ActionLogEntry,
   WorkpieceId,
   WorkpieceSummary,
   BlueprintOutput,
@@ -43,7 +45,12 @@ import WorkpiecePicker, {
   WORKPIECE_RAIL_COLLAPSED_WIDTH,
   WORKPIECE_RAIL_EXPANDED_WIDTH,
 } from './WorkpiecePicker'
-import ChatInterface, { type StreamingProposedChanges, type ActiveFileTarget } from './ChatInterface'
+import ChatInterface, {
+  type ActiveFileTarget,
+  type ChatCodeChanges,
+  type ChatLiveChangeRows,
+  type ChatLiveEditPreviews,
+} from './ChatInterface'
 import { formatOf } from './components/format/formats'
 import { FormatGlyph } from './components/format/FormatVisuals'
 import ShareModal from './ShareModal'
@@ -51,13 +58,15 @@ import { GadgetPresence } from './components/GadgetPresence'
 import BlueprintModal from './BlueprintModal'
 import TopBarNotice from './TopBarNotice'
 import { WorkshopButton, WorkshopIconButton, WorkshopInput } from './components/WorkshopControls'
-import { useActions } from './useActions'
+import { useActionEntries, useActions } from './useActions'
 import DeleteConfirmationDialog from './components/DeleteConfirmationDialog'
+import ReconnectingChip from './components/ReconnectingChip'
 import WorkspaceOpenErrorPage from './components/WorkspaceOpenErrorPage'
 import { useWorkspaceOpen } from './useWorkspaceOpen'
 import { reportIssue } from './errorReporting'
 import GadgetExportMenu from './GadgetExportMenu'
-import { useLocalDevSession } from './useLocalDevSession'
+import { MENU_CONTENT, MENU_ITEM, MENU_ITEM_DANGER, MENU_POSITIONER_STYLE } from './components/menuStyles'
+import { isImeComposing } from './keyboardEvent'
 
 const NO_GADGETS: ReadonlySet<WorkpieceId> = new Set()
 
@@ -323,59 +332,6 @@ function PaneTab({
   )
 }
 
-type MobileEditorSurface = 'conversation' | RightTab
-
-function MobileViewMenu({
-  active,
-  tabs,
-  onSelect,
-  onOpenChange,
-}: {
-  active: MobileEditorSurface
-  tabs: { value: RightTab; label: string }[]
-  onSelect: (surface: MobileEditorSurface) => void
-  onOpenChange?: (open: boolean) => void
-}) {
-  const options: { value: MobileEditorSurface; label: string }[] = [
-    { value: 'conversation', label: 'Chat' },
-    ...tabs,
-  ]
-
-  return (
-    <DropdownMenu onOpenChange={onOpenChange}>
-      <DropdownMenu.Trigger
-        render={
-          <button
-            type="button"
-            aria-label="Choose workspace view"
-            className="group flex h-8 w-8 flex-shrink-0 cursor-pointer items-center justify-center rounded-lg text-kumo-inactive transition-[background-color,color,transform] duration-150 ease-out hover:bg-kumo-tint hover:text-kumo-subtle focus-visible:bg-kumo-tint focus-visible:text-kumo-subtle focus-visible:outline-none active:scale-[0.96] data-[popup-open]:bg-kumo-tint data-[popup-open]:text-kumo-subtle"
-          >
-            <SquaresFour size={18} />
-          </button>
-        }
-      />
-      <DropdownMenu.Content
-        sideOffset={8}
-        collisionPadding={12}
-        className="themed-floating-shadow-lg !z-[1100] !min-w-[170px] rounded-xl border border-kumo-line/70 bg-kumo-base p-1"
-      >
-        {options.map(option => (
-          <DropdownMenu.Item
-            key={option.value}
-            onClick={() => onSelect(option.value)}
-            className="!h-auto rounded-lg !px-2.5 !py-2 text-[13px] leading-4 font-normal tracking-[-0.15px] text-kumo-subtle transition-colors data-highlighted:bg-kumo-tint/70 data-highlighted:text-kumo-default"
-          >
-            <span className="min-w-0 flex-1 truncate">{option.label}</span>
-            {active === option.value && (
-              <Check size={13} weight="bold" className="ml-3 flex-shrink-0 text-kumo-brand" />
-            )}
-          </DropdownMenu.Item>
-        ))}
-      </DropdownMenu.Content>
-    </DropdownMenu>
-  )
-}
-
 const CHAT_WIDTH_STORAGE_KEY = 'gadgets:workshop:chatWidth'
 // Keep the old key prefix so existing "open" / "closed" preferences can migrate lazily.
 const WORKSPACE_VIEW_STORAGE_KEY_PREFIX = 'gadgets:workshop:workspaceVisibility:'
@@ -384,7 +340,6 @@ const MIN_CHAT_WIDTH = 280
 const MIN_WORKSPACE_WIDTH = 400
 const DEFAULT_CHAT_WIDTH = 420
 const WORKSPACE_TRANSITION_MS = 200
-const MOBILE_EDITOR_QUERY = '(max-width: 767px)'
 
 const isBrowser = typeof window !== 'undefined'
 
@@ -503,6 +458,7 @@ export default function GadgetEditor() {
   isEditingTitleRef.current = isEditingTitle
   const [titleInput, setTitleInput] = useState('')
 
+  const rpcConnectionLost = useConnectionLost()
   const {
     overseer,
     metadata,
@@ -527,6 +483,10 @@ export default function GadgetEditor() {
   })
   const [userInfo, setUserInfo] = useState<AiChatAuthorInfo | null>(null)
 
+  // The workspace-level flag covers reopen failures; the socket-level flag covers the outage
+  // window itself, during which the dead stub stays published and no reopen is attempted yet.
+  const showReconnecting = connectionLost || rpcConnectionLost
+
   // ── role gating ────────────────────────────────────────────────────────────────
   // "use"-role collaborators receive a restricted overseer that only permits rendering and
   // interacting with the gadget's deployed UI. We render the minimal use-only view for them (see
@@ -539,17 +499,6 @@ export default function GadgetEditor() {
   const [chatWidth, setChatWidth] = useState(getInitialChatWidth)
   const chatWidthRef = useRef(chatWidth)
   const [isResizing, setIsResizing] = useState(false)
-  const [isMobileLayout, setIsMobileLayout] = useState(
-    () => isBrowser && window.matchMedia(MOBILE_EDITOR_QUERY).matches,
-  )
-  const [mobileSurface, setMobileSurface] = useState<'app' | 'conversation'>('app')
-  const [mobilePrompt, setMobilePrompt] = useState('')
-  const [mobilePromptRequest, setMobilePromptRequest] = useState<{
-    id: number
-    text: string
-  } | null>(null)
-  const [mobileViewMenuOpen, setMobileViewMenuOpen] = useState(false)
-  const mobilePromptRequestIdRef = useRef(0)
   const [activeTab, setActiveTab] = useState<RightTab>('app')
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView | null>(() =>
     getStoredWorkspaceView(id)
@@ -599,6 +548,10 @@ export default function GadgetEditor() {
   // Fullscreen overlay wrapper — we focus this on enter to move focus out of the now-occluded
   // Enter button. From here, Tab moves into the iframe.
   const fullscreenOverlayRef = useRef<HTMLDivElement>(null)
+  const [mobilePrompt, setMobilePrompt] = useState('')
+  const [mobilePromptRequest, setMobilePromptRequest] = useState<{ id: number; text: string } | null>(null)
+  const mobilePromptRequestIdRef = useRef(0)
+  const mobileMenuButtonRef = useRef<HTMLButtonElement>(null)
 
   const enterGadgetFullscreen = useCallback(() => {
     if (window.location.hash !== '#fullscreen') {
@@ -625,7 +578,11 @@ export default function GadgetEditor() {
     if (isGadgetFullscreen) {
       fullscreenOverlayRef.current?.focus()
     } else if (focusBeforeFullscreenRef.current) {
-      focusBeforeFullscreenRef.current.focus()
+      if (focusBeforeFullscreenRef.current.isConnected) {
+        focusBeforeFullscreenRef.current.focus()
+      } else {
+        mobileMenuButtonRef.current?.focus()
+      }
       focusBeforeFullscreenRef.current = null
     }
   }, [isGadgetFullscreen])
@@ -654,9 +611,17 @@ export default function GadgetEditor() {
   // ── code / chat state ────────────────────────────────────────────────────────
   const [uiReloadTrigger, setUiReloadTrigger] = useState(0)
   const [autoApproveReloadTrigger, setAutoApproveReloadTrigger] = useState(0)
-  const [proposedChanges, setProposedChanges] = useState<Uint8Array | undefined>(undefined)
-  const [draftProposedChanges, setDraftProposedChanges] = useState<StreamingProposedChanges | undefined>(undefined)
-  const [streamingProposedChanges, setStreamingProposedChanges] = useState<StreamingProposedChanges | undefined>(undefined)
+  // The selected chat's code-branch snapshot (see ChatCodeChanges in ChatInterface): its code
+  // base and the current epoch's recorded changes, plumbed from the chat subscription into the
+  // code view, which layers them over the per-pin commit-derived doc base.
+  const [chatChanges, setChatChanges] = useState<ChatCodeChanges | undefined>(undefined)
+  // The selected chat's live (unmaterialized) change row stream, stable per chat; the code view
+  // subscribes to it rather than reading rows through renders (see ChatLiveChangeRows).
+  const [liveRows, setLiveRows] = useState<ChatLiveChangeRows | undefined>(undefined)
+  // The selected chat's live edit-preview stream (the agent's in-progress writeFile/editFile
+  // content), likewise subscription-shaped (see ChatLiveEditPreviews).
+  const [liveEditPreviews, setLiveEditPreviews] =
+    useState<ChatLiveEditPreviews | undefined>(undefined)
   const [streamingActiveFileState, setStreamingActiveFileState] = useState<{
     chatId: number
     file: ActiveFileTarget | null | undefined
@@ -667,7 +632,10 @@ export default function GadgetEditor() {
   const [_hasBindings, setHasBindings] = useState(false)
   const [isAgentActive, setIsAgentActive] = useState(false)
   const [hasAnyProposedChanges, setHasAnyProposedChanges] = useState(false)
-  const [selectedChatHasProposedChanges, setSelectedChatHasProposedChanges] = useState(false)
+  // The workpieces the selected chat proposes changes to (see
+  // AiChatMetadata.proposedChangeWorkpieces): drives per-gadget draft previews below.
+  const [selectedChatProposedWorkpieces, setSelectedChatProposedWorkpieces] =
+    useState<readonly WorkpieceId[]>([])
   const selectedChatId = urlChatId
   const chatListReady = chatCount !== null
   const singleInitialChat = chatCount === 1 && hasChatZero
@@ -718,6 +686,13 @@ export default function GadgetEditor() {
       w.chatId === undefined || w.chatId === effectiveSelectedChatId)
   }, [allGadgets, effectiveSelectedChatId])
 
+  // Gadgets still pending (created within) the selected chat: their chat content builds up from
+  // nothing rather than from a pinned commit (see GadgetCodeInterface's pendingGadgetIds).
+  const pendingGadgetIds = useMemo(() => new Set(
+    allGadgets.filter(w => w.chatId !== undefined && w.chatId === effectiveSelectedChatId)
+      .map(w => w.id)
+  ), [allGadgets, effectiveSelectedChatId])
+
   // The selected gadget: explicit URL state wins, followed by the app open in this session (only
   // accepted apps are persisted), then the workspace default and the first visible gadget.
   const selectedGadgetId = useMemo(() => {
@@ -767,16 +742,12 @@ export default function GadgetEditor() {
     }
   }, [id, workpiecesReady, workspaceView, allGadgets, metadata?.defaultGadgetId])
 
-  const selectedFilesRoot = selectedGadgetSummary?.filesRoot
-  const localDevWorkpiece = localDevGadget === undefined
-    ? selectedGadgetSummary
-    : workpieces.get(localDevGadget)
   const sendLocalDevClientLog = useLocalDevSession({
     callback: localDev,
     overseer: overseer?.stub ?? null,
     workspaceId: metadata?.id,
     workspaceTitle: metadata?.title,
-    workpiece: localDevWorkpiece,
+    workpiece: localDevGadget === undefined ? selectedGadgetSummary : workpieces.get(localDevGadget),
     onCodeUpdate: () => setUiReloadTrigger(t => t + 1),
   })
   // The stub for the selected gadget arrives via an effect; during a switch it briefly lags the
@@ -795,16 +766,24 @@ export default function GadgetEditor() {
       ? streamingActiveFile.filename
       : undefined
 
-  const { actionsById } = useActions(overseer?.stub ?? null)
-  // Hook bindings change once in a while, but `actionsById` is a fresh Map on every action-log
-  // frame. Track just the bindHook enable states so the refetch isn't driven at animation rate.
-  const hookSignature = useMemo(() => {
-    const parts: string[] = []
-    for (const record of actionsById.values()) {
-      if (record.type === 'bindHook') parts.push(`${record.hookId}:${record.enabled}`)
-    }
-    return parts.join()
-  }, [actionsById])
+  const overseerStub = overseer?.stub ?? null
+  const { pending: pendingActions } = useActions(overseerStub)
+  // Hook bindings change once in a while; fold the entry stream into a signature over just the
+  // bindHook enable states, in state only when it changes, so the refetch below isn't driven at
+  // animation rate. listHooks() is the authoritative initial source; entries only trigger
+  // refetches. useActionEntries replays already-received entries on mount, repopulating the ref
+  // after the reset when the stub changes.
+  const hookStatesRef = useRef(new Map<number, string>())
+  const [hookSignature, setHookSignature] = useState('')
+  useEffect(() => {
+    hookStatesRef.current = new Map()
+    setHookSignature('')
+  }, [overseerStub])
+  useActionEntries(overseerStub, record => {
+    if (record.type !== 'bindHook') return
+    hookStatesRef.current.set(record.id, `${record.hookId}:${record.enabled}`)
+    setHookSignature([...hookStatesRef.current.values()].join())
+  })
   const [hookedGadgetIds, setHookedGadgetIds] = useState<ReadonlySet<WorkpieceId>>(NO_GADGETS)
   useEffect(() => {
     if (!overseer || metadata === null || isUseOnly) return
@@ -817,38 +796,38 @@ export default function GadgetEditor() {
     // Clear on teardown so a workspace switch never shows the previous workspace's indicators.
     return () => { cancelled = true; setHookedGadgetIds(NO_GADGETS) }
   }, [overseer, hookSignature, metadata !== null, isUseOnly])
-  const pendingActions = useMemo(() => {
-    const pending: ActionLogEntry[] = []
-    for (const record of actionsById.values()) {
-      if (record.state === 'pending') pending.push(record)
-    }
-    return pending
-  }, [actionsById])
-  const pendingActionsCount = pendingActions.length
+  const pendingActionCount = pendingActions.length
 
   // Whether the *selected* gadget has code. When no gadget is selected, the code interface is
   // unmounted and raw `hasCode` can't update, but a gadget-less workspace has no code to show.
-  const effectiveHasCode = selectedFilesRoot !== undefined
+  const effectiveHasCode = selectedGadgetSummary !== undefined
     ? hasCode
     : workpiecesReady ? false : null
 
   const codeStateReady = effectiveHasCode !== null
   const hasCodeRelatedState = effectiveHasCode === true
     || hasAnyProposedChanges
-    || streamingProposedChanges !== undefined
+    || streamingActiveFile != null
   const layoutModeReady = chatListReady && (codeStateReady || hasCodeRelatedState)
 
+  // Whether any gadget has committed code, known synchronously from the workpiece summaries (a
+  // head commit only exists once a chat's changes have been accepted). `hasCode` can't serve
+  // here: it reflects the *fetched* head tree, so on the first accept the proposed changes clear
+  // before the new head's tree arrives, and simple mode must not flash on during that window --
+  // the URL-alignment effect below would strip the chat from the URL, dropping the user back to
+  // the chat list once the tree loads and the mode flips back. (Kept out of layoutModeReady /
+  // hasCodeRelatedState so initial-load sequencing is unchanged.)
+  const hasCommittedCode = allGadgets.some(g => g.commitId !== undefined)
+
   // Wait for all initial subscriptions before choosing the new-workspace chat-only layout.
-  const simpleMode = layoutModeReady && !hasCodeRelatedState && singleInitialChat
-    && visibleGadgets.length <= 1
+  const simpleMode = layoutModeReady && !hasCodeRelatedState && !hasCommittedCode
+    && singleInitialChat && visibleGadgets.length <= 1
   const hasAnyApps = allGadgets.length > 0
   const showingActivity = workspaceView?.mode === 'activity'
   const showFullEditor = layoutModeReady && (
     showingActivity || (hasAnyApps && (workspaceView === null ? !simpleMode : workspaceView.mode === 'app'))
   )
-  const mobileShowsApp = isMobileLayout && hasAnyApps && mobileSurface === 'app'
-  const hideMobileEditorTopBar = mobileShowsApp && activeTab === 'app'
-  const showOutputRail = !isMobileLayout && layoutModeReady && hasAnyApps && !showFullEditor
+  const showOutputRail = layoutModeReady && hasAnyApps && !showFullEditor
   const paneShowsActivity = showingActivity || activityClosing
   useEffect(() => {
     if (!activityClosing) return
@@ -860,8 +839,13 @@ export default function GadgetEditor() {
     ? 'transition-[width,opacity] duration-200 ease-out'
     : ''
 
+  // Show the selected chat's draft only when it proposes changes to the *selected* gadget: a
+  // chat that touched some other gadget would otherwise run this one as a needlessly separate
+  // chat-scoped instance with identical code (the backend applies the same per-gadget rule in
+  // getGadgetFacetFetcher).
   const previewChatId =
-    selectedChatHasProposedChanges && effectiveSelectedChatId !== null
+    effectiveSelectedChatId !== null && selectedGadgetId !== null &&
+        selectedChatProposedWorkpieces.includes(selectedGadgetId)
       ? effectiveSelectedChatId
       : undefined
 
@@ -1000,14 +984,6 @@ export default function GadgetEditor() {
     return () => window.removeEventListener('resize', handleResize)
   }, [])
 
-  useEffect(() => {
-    const media = window.matchMedia(MOBILE_EDITOR_QUERY)
-    const handleChange = () => setIsMobileLayout(media.matches)
-    handleChange()
-    media.addEventListener('change', handleChange)
-    return () => media.removeEventListener('change', handleChange)
-  }, [])
-
   // ── chat count / auto-switch ─────────────────────────────────────────────────
   const handleChatCountChange = useCallback((count: number, chatZeroExists: boolean) => {
     setChatCount(count)
@@ -1064,40 +1040,15 @@ export default function GadgetEditor() {
     setActiveTab(tab)
   }, [])
 
-  const handleMobileSurfaceSelect = useCallback((surface: MobileEditorSurface) => {
-    if (surface === 'conversation') {
-      setMobileSurface('conversation')
-      return
-    }
-    handleTabSelect(surface)
-    setMobileSurface('app')
-  }, [handleTabSelect])
-
-  const handleMobilePromptSubmit = useCallback((event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    const text = mobilePrompt.trim()
-    if (!text) return
-
-    mobilePromptRequestIdRef.current += 1
-    setMobilePromptRequest({ id: mobilePromptRequestIdRef.current, text })
-    setMobilePrompt('')
-    setMobileSurface('conversation')
-  }, [mobilePrompt])
-
-  const handleMobilePromptConsumed = useCallback((requestId: number) => {
-    setMobilePromptRequest(current => current?.id === requestId ? null : current)
-  }, [])
-
   useEffect(() => {
-    setProposedChanges(undefined)
-    setDraftProposedChanges(undefined)
-    setStreamingProposedChanges(undefined)
+    setChatChanges(undefined)
+    setLiveRows(undefined)
     setStreamingActiveFileState(null)
     setHasCode(null)
     setChatCount(null)
     setHasChatZero(false)
     setHasAnyProposedChanges(false)
-    setSelectedChatHasProposedChanges(false)
+    setSelectedChatProposedWorkpieces([])
     setWorkspaceView(getStoredWorkspaceView(id))
     openedWorkpieceParamRef.current = null
     activityReturnViewRef.current = null
@@ -1108,9 +1059,6 @@ export default function GadgetEditor() {
     knownWorkpieceIdsRef.current = null
     turnOutputRef.current = null
     setUserNavigatedToList(false)
-    setMobileSurface('app')
-    setMobilePrompt('')
-    setMobilePromptRequest(null)
   }, [id])
 
   // ── navigation helper ────────────────────────────────────────────────────────
@@ -1319,7 +1267,14 @@ export default function GadgetEditor() {
   }, [overseer])
 
   // ── reload UI when preview branch/code changes ────────────────────────────────
-  useEffect(() => { setUiReloadTrigger(t => t + 1) }, [previewChatId, proposedChanges])
+  useEffect(() => {
+    // Every loaded chat has a code snapshot, even when it has no proposed changes. Only a chat
+    // that actually owns the preview should invalidate the iframe; chatId changes themselves
+    // remount GadgetUISession when entering or leaving a preview.
+    if (previewChatId !== undefined && chatChanges?.chatId === previewChatId) {
+      setUiReloadTrigger(t => t + 1)
+    }
+  }, [previewChatId, chatChanges])
 
   // ── user info ─────────────────────────────────────────────────────────────────
   useEffect(() => {
@@ -1327,13 +1282,17 @@ export default function GadgetEditor() {
   }, [authenticatedApi])
 
   // ── title save/cancel ─────────────────────────────────────────────────────────
+  const titleSaveInFlight = useRef(false)
   const handleSaveTitle = async () => {
     if (!overseer || !titleInput.trim()) return
+    if (titleSaveInFlight.current) return
+    titleSaveInFlight.current = true
     try {
       await overseer.stub.setTitle(titleInput.trim())
       updateTitle(titleInput.trim())
       setIsEditingTitle(false)
     } catch { toasts.add({ title: 'Failed to update title', variant: 'error' }) }
+    finally { titleSaveInFlight.current = false }
   }
   const handleCancelEdit = () => {
     setTitleInput(metadata?.title || '')
@@ -1365,9 +1324,6 @@ export default function GadgetEditor() {
   // ── shared height tokens ──────────────────────────────────────────────────────
   const TOPBAR_H = 56   // h-14 (matches home page Header)
   const TABBAR_H = 48   // h-12
-  const MOBILE_PROMPT_BAR_H = 56
-  const visibleTopBarHeight = hideMobileEditorTopBar ? 0 : TOPBAR_H
-  const RIGHT_CONTENT_H = `calc(100vh - ${visibleTopBarHeight}px - ${isMobileLayout ? MOBILE_PROMPT_BAR_H : TABBAR_H}px)`
 
   // ── error / loading states ────────────────────────────────────────────────────
   if (error?.kind === 'open') {
@@ -1382,7 +1338,7 @@ export default function GadgetEditor() {
 
   if (error?.kind === 'message') {
     return (
-      <div className="min-h-screen flex items-center justify-center flex-col gap-4 bg-kumo-base">
+      <div className="flex min-h-full items-center justify-center flex-col gap-4 bg-kumo-base">
         {/* Observer-verification denials list one line per failed connection, so preserve newlines. */}
         <p className="text-sm text-kumo-danger whitespace-pre-line text-center max-w-lg">
           {error.message}
@@ -1404,7 +1360,7 @@ export default function GadgetEditor() {
   if (!metadata || !overseer || !workpiecesReady ||
       (selectedGadgetId !== null && gadget === null)) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-kumo-base">
+      <div className="flex min-h-full items-center justify-center bg-kumo-base">
         <div className="flex flex-col items-center gap-3">
           <div className="w-8 h-8 border-2 border-kumo-brand border-t-transparent rounded-full animate-spin" />
           <p className="text-sm text-kumo-subtle">Loading workspace…</p>
@@ -1437,17 +1393,25 @@ export default function GadgetEditor() {
     )
   }
 
+  const openMobilePane = (tab: RightTab) => {
+    handleTabSelect(tab)
+    if (selectedGadgetId !== null) setWorkspaceVisibility('open', selectedGadgetId)
+  }
+
+  const mobilePreviewActive = showFullEditor && !paneShowsActivity && activeTab === 'app'
+  const mobileViewLabel = !showFullEditor ? 'Chat' : paneShowsActivity ? 'Activity' : rightTabs(selectedGadgetSummary?.output).find(tab => tab.value === activeTab)?.label
+
   // ── always render the full two-pane edit layout; preview overlays on top ──────
   return (
-    <div className="flex flex-col h-screen overflow-hidden bg-kumo-base relative">
-      {/* ═══ SHARED TOP BAR (the mobile live-app surface gives this space to the gadget) ═══ */}
+    <div className="relative flex h-full flex-col overflow-hidden bg-kumo-base">
+      {/* ═══ SHARED TOP BAR (visible in both modes) ════════════════════════════ */}
       <div
-        className={`${hideMobileEditorTopBar ? 'hidden md:flex' : 'flex'} relative items-center justify-between px-4 sm:px-6 backdrop-blur-md border-b border-kumo-line flex-shrink-0 gap-3`}
+        className={`${mobilePreviewActive ? 'hidden md:flex' : 'flex'} relative items-center justify-between px-4 sm:px-6 backdrop-blur-md border-b border-kumo-line flex-shrink-0 gap-3`}
         style={{ height: TOPBAR_H, backgroundColor: 'color-mix(in srgb, var(--color-kumo-base) 80%, transparent)' }}
       >
         <TopBarNotice />
         {/* Left: logo / title */}
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           <Link
             to="/"
             aria-label="Home"
@@ -1461,29 +1425,30 @@ export default function GadgetEditor() {
           <span className="text-kumo-inactive flex-shrink-0">/</span>
 
           {isEditingTitle ? (
-            <div className="flex items-center gap-1">
+            <div className="flex min-w-0 items-center gap-1">
               <WorkshopInput
                 type="text"
                 value={titleInput}
                 onChange={e => setTitleInput(e.target.value)}
                 onKeyDown={e => {
+                  if (isImeComposing(e)) return
                   if (e.key === 'Enter') handleSaveTitle()
                   if (e.key === 'Escape') handleCancelEdit()
                 }}
                 autoFocus
-                className="!h-7 w-56 bg-kumo-tint text-[14px] leading-5 font-medium tracking-[-0.25px]"
+                className="!h-9 w-[min(14rem,45vw)] bg-kumo-tint text-[16px] leading-5 font-medium md:!h-7 md:text-[14px]"
               />
               <WorkshopIconButton
                 onClick={handleSaveTitle}
                 disabled={!titleInput.trim()}
-                className="!h-7 !w-7 hover:text-kumo-brand disabled:opacity-30"
+                className="!h-9 !w-9 hover:text-kumo-brand disabled:opacity-30 md:!h-7 md:!w-7"
                 aria-label="Save workspace title"
               >
                 <Check size={14} />
               </WorkshopIconButton>
               <WorkshopIconButton
                 onClick={handleCancelEdit}
-                className="!h-7 !w-7"
+                className="!h-9 !w-9 md:!h-7 md:!w-7"
                 aria-label="Cancel title edit"
               >
                 <X size={14} />
@@ -1494,36 +1459,28 @@ export default function GadgetEditor() {
               <span className="text-[14px] leading-5 font-medium tracking-[-0.25px] text-kumo-default truncate">
                 {metadata.title}
               </span>
-              <WorkshopIconButton
-                onClick={() => setIsEditingTitle(true)}
-                className="!h-7 !w-7 flex-shrink-0"
-                title="Rename workspace"
-                aria-label="Rename workspace"
-              >
-                <Pencil size={16} />
-              </WorkshopIconButton>
+              <span className="hidden md:inline-flex">
+                <WorkshopIconButton
+                  onClick={() => setIsEditingTitle(true)}
+                  className="!h-7 !w-7 flex-shrink-0"
+                  title="Rename workspace"
+                  aria-label="Rename workspace"
+                >
+                  <Pencil size={16} />
+                </WorkshopIconButton>
+              </span>
             </div>
           )}
 
           {metadata.owner && (
-            <span className="text-xs text-kumo-inactive flex-shrink-0">
+            <span className="hidden text-xs text-kumo-inactive sm:inline">
               by {metadata.owner.name}
             </span>
           )}
         </div>
 
         {/* Right: presence, cost, workspace, share, blueprints */}
-        <div className="flex items-center gap-1 flex-shrink-0">
-          <WorkshopIconButton
-            className="md:!hidden"
-            onClick={() => setBlueprintModalOpen(true)}
-            disabled={!selectedGadgetStub}
-            title="Blueprints"
-            aria-label="Blueprints"
-          >
-            <Blueprint size={16} />
-          </WorkshopIconButton>
-          <div className="hidden items-center gap-1 md:flex">
+        <div className="hidden flex-shrink-0 items-center gap-1 md:flex">
           <GadgetPresence
             overseer={overseer.stub}
             authenticatedApi={authenticatedApi}
@@ -1531,22 +1488,14 @@ export default function GadgetEditor() {
           />
 
           {metadata.totalCost != null && (
-            <span className="mr-2 text-[12px] leading-4 font-normal tracking-[-0.2px] text-kumo-subtle">
+            <span className="ml-3 mr-2 text-[12px] leading-4 font-normal tracking-[-0.2px] text-kumo-subtle">
               {formatHeaderCost(metadata.totalCost)}
             </span>
           )}
 
-          <ActivityNotifications
-            overseer={overseer.stub}
-            pendingActions={pendingActions}
-            onViewActivity={openActivity}
-          />
+          <ActivityNotifications overseer={overseer.stub} onViewActivity={openActivity} />
 
-          {connectionLost && (
-            <span className="text-xs text-kumo-warning px-2 py-0.5 rounded-full bg-kumo-warning-tint border border-kumo-warning/20">
-              Reconnecting…
-            </span>
-          )}
+          {showReconnecting && <ReconnectingChip />}
 
           <WorkshopIconButton
             onClick={() => setShareModalOpen(true)}
@@ -1575,22 +1524,139 @@ export default function GadgetEditor() {
               <Trash size={16} />
             </WorkshopIconButton>
           )}
-          </div>
 
-          {/* User menu */}
-          <div className="md:ml-2">
-            <UserMenu />
-          </div>
+        </div>
+        <div className="ml-1 flex shrink-0 items-center gap-2">
+          <span className="md:hidden">{showReconnecting && <ReconnectingChip />}</span>
+          {/* Desktop reaches Export from the gadget pane's tab bar, which is hidden on phones. */}
+          <span className="md:hidden">
+            <GadgetExportMenu
+              gadget={selectedGadgetStub}
+              gadgetTitle={selectedGadgetSummary?.title ?? 'Gadget'}
+              chatId={previewChatId}
+            />
+          </span>
+          <UserMenu />
         </div>
       </div>
 
+      <nav aria-label="Workspace navigation" className="order-last flex min-h-16 shrink-0 items-center gap-2 border-t border-kumo-line bg-kumo-base px-3 py-2 md:hidden">
+        <DropdownMenu>
+          <DropdownMenu.Trigger
+            render={
+              <button
+                type="button"
+                ref={mobileMenuButtonRef}
+                aria-label="Choose workspace view"
+                className="relative flex h-11 shrink-0 items-center justify-center gap-2 rounded-lg px-2 text-kumo-subtle hover:bg-kumo-tint"
+              >
+                <SquaresFour size={22} />
+                {!showFullEditor && <span className="text-sm">{mobileViewLabel}</span>}
+                {pendingActionCount > 0 && <span className="absolute right-1 top-1 h-2 w-2 rounded-full bg-kumo-brand" />}
+              </button>
+            }
+          />
+          <DropdownMenu.Content side="top" sideOffset={8} collisionPadding={12} className={MENU_CONTENT} style={MENU_POSITIONER_STYLE}>
+            {[{ value: 'chat' as const, label: 'Chat' }, ...rightTabs(selectedGadgetSummary?.output), { value: 'activity' as const, label: pendingActionCount > 0 ? `Activity (${pendingActionCount})` : 'Activity' }].map(tab => (
+              <DropdownMenu.Item
+                key={tab.value}
+                disabled={tab.value !== 'chat' && tab.value !== 'activity' && !selectedGadgetStub}
+                onClick={() => {
+                  if (tab.value === 'chat') setWorkspaceVisibility('closed')
+                  else if (tab.value === 'activity') openActivity(pendingActionCount > 0 ? 'review' : 'history')
+                  else openMobilePane(tab.value)
+                }}
+                className={`${MENU_ITEM} !min-h-11`}
+              >
+                <span className="flex-1">{tab.label}</span>
+                {((tab.value === 'chat' && !showFullEditor) || (tab.value === 'activity' && paneShowsActivity) || (showFullEditor && !paneShowsActivity && tab.value === activeTab)) && <Check size={16} className="ml-3 text-kumo-brand" />}
+              </DropdownMenu.Item>
+            ))}
+            {visibleGadgets.length > 1 && <DropdownMenu.Separator />}
+            {visibleGadgets.length > 1 && visibleGadgets.map(workpiece => (
+              <DropdownMenu.Item
+                key={workpiece.id}
+                onClick={() => handleSelectWorkpiece(workpiece.id)}
+                className={`${MENU_ITEM} !min-h-11`}
+              >
+                {workpiece.title}
+              </DropdownMenu.Item>
+            ))}
+          </DropdownMenu.Content>
+        </DropdownMenu>
+        {showFullEditor && (
+          <form
+            className="flex h-11 min-w-0 flex-1 items-center gap-1 rounded-xl border border-kumo-line bg-kumo-base pl-3 pr-1"
+            onSubmit={event => {
+              event.preventDefault()
+              const text = mobilePrompt.trim()
+              if (!text) return
+              setMobilePromptRequest({ id: ++mobilePromptRequestIdRef.current, text })
+              setMobilePrompt('')
+              setWorkspaceVisibility('closed')
+            }}
+          >
+            <input
+              value={mobilePrompt}
+              onChange={event => setMobilePrompt(event.target.value)}
+              aria-label="Message the conversation"
+              placeholder="Ask for a change…"
+              className="min-w-0 flex-1 bg-transparent text-[16px] text-kumo-default outline-none placeholder:text-kumo-inactive"
+            />
+            <WorkshopIconButton type="submit" aria-label="Send message and open conversation" disabled={!mobilePrompt.trim()} className="!h-11 !w-11">
+              <ArrowUp size={20} weight="bold" />
+            </WorkshopIconButton>
+          </form>
+        )}
+        <DropdownMenu>
+          <DropdownMenu.Trigger render={
+            <button type="button" aria-label="Workspace actions" className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-kumo-subtle hover:bg-kumo-tint">
+              <DotsThree size={22} weight="bold" />
+            </button>
+          } />
+          <DropdownMenu.Content side="top" sideOffset={8} collisionPadding={12} className={MENU_CONTENT} style={MENU_POSITIONER_STYLE}>
+            <DropdownMenu.Item onClick={() => setIsEditingTitle(true)} className={`${MENU_ITEM} !min-h-11`}>
+              Rename workspace
+            </DropdownMenu.Item>
+            <DropdownMenu.Item onClick={() => setShareModalOpen(true)} className={`${MENU_ITEM} !min-h-11`}>
+              Share workspace
+            </DropdownMenu.Item>
+            <DropdownMenu.Item
+              disabled={!selectedGadgetStub}
+              onClick={() => setBlueprintModalOpen(true)}
+              className={`${MENU_ITEM} !min-h-11`}
+            >
+              Blueprints
+            </DropdownMenu.Item>
+            <DropdownMenu.Item
+              disabled={!mobilePreviewActive}
+              onClick={enterGadgetFullscreen}
+              className={`${MENU_ITEM} !min-h-11`}
+            >
+              Full-screen preview
+            </DropdownMenu.Item>
+            {!metadata.owner && (
+              <>
+                <DropdownMenu.Separator />
+                <DropdownMenu.Item
+                  variant="danger"
+                  onClick={() => setDeleteDialogOpen(true)}
+                  className={`${MENU_ITEM_DANGER} !min-h-11`}
+                >
+                  Delete workspace
+                </DropdownMenu.Item>
+              </>
+            )}
+          </DropdownMenu.Content>
+        </DropdownMenu>
+      </nav>
+
       {/* ═══ BODY ═════════════════════════════════════════════════════════════ */}
-      <div className="flex flex-1 min-h-0 flex-col relative overflow-hidden">
-        <div className="flex flex-1 min-h-0 relative overflow-hidden">
+      <div className="flex flex-1 min-h-0 relative overflow-hidden">
 
         {isAgentActive && (
           <div
-            className="absolute left-0 h-0 z-10"
+            className="absolute left-0 z-10 h-0 max-md:!right-0 max-md:!top-0"
             style={{ top: simpleMode ? 0 : TABBAR_H, right: outputRailWidth }}
           >
             <div className="absolute left-0 right-0 h-0.5 bg-kumo-fill overflow-hidden">
@@ -1601,14 +1667,11 @@ export default function GadgetEditor() {
 
         {/* ── LEFT: Chat pane ──────────────────────────────────────────────────── */}
         <div
-          className={`${isMobileLayout && mobileShowsApp ? 'hidden' : 'flex'} flex-col flex-shrink-0 overflow-hidden ${workspaceTransitionClass} ${!isMobileLayout && showFullEditor ? 'border-r border-kumo-line' : ''}`}
+          className={`flex flex-col flex-shrink-0 max-md:!w-full ${showFullEditor ? 'max-md:hidden' : ''} ${workspaceTransitionClass} ${showFullEditor ? 'border-r border-kumo-line' : ''}`}
           style={{
-            width: isMobileLayout
-              ? mobileShowsApp ? 0 : '100%'
-              : showFullEditor
+            width: showFullEditor
               ? chatWidth
               : `calc(100% - ${outputRailWidth}px)`,
-            opacity: isMobileLayout && mobileShowsApp ? 0 : 1,
           }}
         >
           {overseer ? (
@@ -1616,12 +1679,13 @@ export default function GadgetEditor() {
               <div className={layoutModeReady ? 'h-full' : 'h-full invisible'}>
                 <ChatInterface
                   key={id}
+                  workspaceId={id}
                   overseer={overseer.stub}
                   selectedChatId={effectiveSelectedChatId}
                   onNavigateToChat={navigateToChat}
-                  onProposedChangesChange={setProposedChanges}
-                  onDraftProposedChangesChange={setDraftProposedChanges}
-                  onStreamingProposedChangesChange={updates => setStreamingProposedChanges(updates)}
+                  onChatChangesChange={setChatChanges}
+                  onLiveRowsChange={setLiveRows}
+                  onLiveEditPreviewsChange={setLiveEditPreviews}
                   onStreamingActiveFileChange={handleStreamingActiveFileChange}
                   pendingConsoleLogCount={consoleLogCount}
                   consoleLogPreview={
@@ -1641,19 +1705,11 @@ export default function GadgetEditor() {
                   onAgentActiveChange={handleAgentActiveChange}
                   onAutoApproveChange={() => setAutoApproveReloadTrigger(t => t + 1)}
                   onHasAnyCodeChange={setHasAnyProposedChanges}
-                  onSelectedChatHasProposedChangesChange={setSelectedChatHasProposedChanges}
+                  onSelectedChatProposedChangesChange={setSelectedChatProposedWorkpieces}
                   onOpenGadget={handleSelectWorkpiece}
                   outputOfWorkpiece={outputOfWorkpiece}
                   externalMessage={mobilePromptRequest}
-                  onExternalMessageConsumed={handleMobilePromptConsumed}
-                  composerLeadingAction={isMobileLayout && hasAnyApps ? (
-                    <MobileViewMenu
-                      active="conversation"
-                      tabs={rightTabs(selectedGadgetSummary?.output)}
-                      onSelect={handleMobileSurfaceSelect}
-                      onOpenChange={setMobileViewMenuOpen}
-                    />
-                  ) : undefined}
+                  onExternalMessageConsumed={requestId => setMobilePromptRequest(current => current?.id === requestId ? null : current)}
                 />
               </div>
 
@@ -1671,13 +1727,12 @@ export default function GadgetEditor() {
               <div className="w-6 h-6 border-2 border-kumo-brand border-t-transparent rounded-full animate-spin" />
             </div>
           )}
-
         </div>
 
         {/* ── Resize handle ───────────────────────────────────────────────────── */}
         <div
-          className={`flex-shrink-0 overflow-visible bg-kumo-line cursor-col-resize relative touch-none ${workspaceTransitionClass}`}
-          style={{ width: !isMobileLayout && showFullEditor ? 1 : 0 }}
+          className={`relative flex-shrink-0 touch-none cursor-col-resize overflow-visible bg-kumo-line max-md:hidden ${workspaceTransitionClass}`}
+          style={{ width: showFullEditor ? 1 : 0 }}
           onPointerDown={handleResizePointerDown}
           onPointerMove={handleResizePointerMove}
           onPointerUp={handleResizePointerUp}
@@ -1688,20 +1743,18 @@ export default function GadgetEditor() {
 
         {/* ── RIGHT: App / Code / Connections tabs ───────────────────────────── */}
         <div
-          className={`${isMobileLayout && !mobileShowsApp ? 'hidden' : 'flex'} flex-shrink-0 min-w-0 overflow-hidden bg-kumo-base ${workspaceTransitionClass}`}
+          className={`flex flex-shrink-0 min-w-0 overflow-hidden bg-kumo-base max-md:!w-full max-md:!opacity-100 ${!showFullEditor ? 'max-md:hidden' : ''} ${workspaceTransitionClass}`}
           style={{
-            width: isMobileLayout
-              ? mobileShowsApp ? '100%' : 0
-              : showFullEditor ? `calc(100% - ${chatWidth}px - 1px)` : 0,
-            opacity: isMobileLayout ? Number(mobileShowsApp) : Number(showFullEditor),
+            width: showFullEditor ? `calc(100% - ${chatWidth}px - 1px)` : 0,
+            opacity: showFullEditor ? 1 : 0,
           }}
         >
           <div className="flex flex-col flex-1 min-w-0 overflow-hidden">
           <div
-            className="hidden items-center gap-2 border-b border-kumo-line px-3 flex-shrink-0 md:flex"
+            className="hidden flex-shrink-0 items-center gap-2 border-b border-kumo-line px-3 md:flex"
             style={{ height: TABBAR_H }}
           >
-            <div className="hidden min-w-0 flex-1 items-center overflow-hidden md:flex">
+            <div className="flex min-w-0 flex-1 items-center overflow-hidden">
               {paneShowsActivity ? (
                 <PaneLabel icon={Pulse} title="Activity" />
               ) : visibleGadgets.length > 1 ? (
@@ -1727,7 +1780,7 @@ export default function GadgetEditor() {
                       key={tab.value}
                       active={activityView === tab.value}
                       label={tab.label}
-                      count={tab.value === 'review' ? pendingActionsCount : undefined}
+                      count={tab.value === 'review' ? pendingActionCount : undefined}
                       onClick={() => setActivityView(tab.value)}
                     />
                   ))
@@ -1742,52 +1795,60 @@ export default function GadgetEditor() {
               </div>
 
               {!paneShowsActivity && (
-                <div className="hidden md:block">
-                  <GadgetExportMenu
-                    gadget={selectedGadgetStub}
-                    gadgetTitle={selectedGadgetSummary?.title ?? 'Gadget'}
-                    chatId={previewChatId}
-                    disabled={activeTab !== 'app' || previewMode}
-                  />
-                </div>
+                <GadgetExportMenu
+                  gadget={selectedGadgetStub}
+                  gadgetTitle={selectedGadgetSummary?.title ?? 'Gadget'}
+                  chatId={previewChatId}
+                />
               )}
 
               {!paneShowsActivity && (
-                <div className="hidden md:block">
-                  <WorkshopIconButton
-                    aria-label="Enter full screen"
-                    title={activeTab === 'app' && !previewMode
-                      ? 'Full screen'
-                      : `Full screen is available in ${formatOf(selectedGadgetSummary?.output).noun} view`}
-                    onClick={enterGadgetFullscreen}
-                    disabled={activeTab !== 'app' || previewMode}
-                  >
-                    <ArrowsOutSimple size={17} />
-                  </WorkshopIconButton>
-                </div>
+                <WorkshopIconButton
+                  aria-label="Enter full screen"
+                  title={activeTab === 'app' && !previewMode
+                    ? 'Full screen'
+                    : `Full screen is available in ${formatOf(selectedGadgetSummary?.output).noun} view`}
+                  onClick={enterGadgetFullscreen}
+                  disabled={activeTab !== 'app' || previewMode}
+                >
+                  <ArrowsOutSimple size={17} />
+                </WorkshopIconButton>
               )}
 
-              <div className="hidden md:block">
-                <WorkshopIconButton
-                  aria-label={paneShowsActivity ? 'Close activity' : 'Close gadget pane'}
-                  title="Close"
-                  onClick={closeWorkspacePane}
-                >
-                  <X size={16} />
-                </WorkshopIconButton>
-              </div>
+              <WorkshopIconButton
+                aria-label={paneShowsActivity ? 'Close activity' : 'Close gadget pane'}
+                title="Close"
+                onClick={closeWorkspacePane}
+              >
+                <X size={16} />
+              </WorkshopIconButton>
             </div>
           </div>
 
-          <div className="flex-1 min-h-0 overflow-hidden">
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             {paneShowsActivity && (
-              <Activity
-                overseer={overseer.stub}
-                view={activityView}
-                onViewChange={setActivityView}
-                onAutoApproveChange={() => setAutoApproveReloadTrigger(t => t + 1)}
-                autoApproveReloadTrigger={autoApproveReloadTrigger}
-              />
+              <div className="flex h-11 items-center gap-1 overflow-x-auto border-b border-kumo-line px-2 md:hidden">
+                {ACTIVITY_TABS.map(tab => (
+                  <PaneTab
+                    key={tab.value}
+                    active={activityView === tab.value}
+                    label={tab.label}
+                    count={tab.value === 'review' ? pendingActionCount : undefined}
+                    onClick={() => setActivityView(tab.value)}
+                  />
+                ))}
+              </div>
+            )}
+            {paneShowsActivity && (
+              <div className="min-h-0 flex-1">
+                <Activity
+                  overseer={overseer.stub}
+                  view={activityView}
+                  onViewChange={setActivityView}
+                  onAutoApproveChange={() => setAutoApproveReloadTrigger(t => t + 1)}
+                  autoApproveReloadTrigger={autoApproveReloadTrigger}
+                />
+              </div>
             )}
             <div className={paneShowsActivity ? 'hidden' : 'contents'}>
             <div
@@ -1800,7 +1861,7 @@ export default function GadgetEditor() {
                 activeTab !== 'app' || previewMode
                   ? 'hidden'
                   : isGadgetFullscreen
-                    ? 'fixed inset-0 z-20 bg-kumo-base outline-none'
+                    ? 'visual-viewport-fixed z-20 bg-kumo-base outline-none'
                     : 'h-full'
               }
             >
@@ -1808,7 +1869,7 @@ export default function GadgetEditor() {
                 <GadgetUI
                   key={selectedGadgetId}
                   gadget={selectedGadgetStub}
-                  height={isGadgetFullscreen ? '100%' : RIGHT_CONTENT_H}
+                  height="100%"
                   reloadTrigger={uiReloadTrigger}
                   isVisible={activeTab === 'app' && !previewMode}
                   chatId={previewChatId}
@@ -1816,7 +1877,7 @@ export default function GadgetEditor() {
                   onIframeEscape={isGadgetFullscreen ? exitGadgetFullscreen : undefined}
                 />
               ) : !previewMode && (
-                <NoGadgetPlaceholder height={RIGHT_CONTENT_H} />
+                <NoGadgetPlaceholder height="100%" />
               )}
               {isGadgetFullscreen && showFullscreenHint && (
                 <div
@@ -1832,24 +1893,24 @@ export default function GadgetEditor() {
             </div>
 
             <div className={activeTab === 'code' ? 'h-full' : 'hidden'}>
-              {overseer && selectedFilesRoot !== undefined ? (
+              {overseer && selectedGadgetSummary ? (
                 <GadgetCodeInterface
                   overseer={overseer.stub}
-                  filesRoot={selectedFilesRoot}
-                  height={RIGHT_CONTENT_H}
-                  onCodeChange={() => setUiReloadTrigger(t => t + 1)}
+                  workpieceId={selectedGadgetSummary.id}
+                  headCommitId={selectedGadgetSummary.commitId}
+                  height="100%"
                   selectedChatId={effectiveSelectedChatId}
-                  proposedChanges={proposedChanges}
-                  draftProposedChanges={draftProposedChanges}
-                  streamingProposedChanges={streamingProposedChanges}
+                  chatChanges={chatChanges}
+                  liveRows={liveRows}
+                  liveEditPreviews={liveEditPreviews}
+                  pendingGadgetIds={pendingGadgetIds}
                   streamingActiveFile={streamingActiveFileForSelected}
                   isAgentActive={isAgentActive}
                   isVisible={activeTab === 'code'}
                   onHasCodeChange={setHasCode}
-                  suppressMobileFileButton={mobileViewMenuOpen}
                 />
               ) : (
-                <NoGadgetPlaceholder height={RIGHT_CONTENT_H} />
+                <NoGadgetPlaceholder height="100%" />
               )}
             </div>
 
@@ -1866,69 +1927,36 @@ export default function GadgetEditor() {
                   onHasGatekeepersChange={setHasBindings}
                 />
               ) : (
-                <NoGadgetPlaceholder height={RIGHT_CONTENT_H} />
+                <NoGadgetPlaceholder height="100%" />
               )}
             </div>
 
             </div>
           </div>
-
-          <div
-            className="flex flex-shrink-0 items-center gap-2 border-t border-kumo-line bg-kumo-elevated px-3 md:hidden"
-            style={{ height: MOBILE_PROMPT_BAR_H }}
-          >
-            <MobileViewMenu
-              active={activeTab}
-              tabs={rightTabs(selectedGadgetSummary?.output)}
-              onSelect={handleMobileSurfaceSelect}
-              onOpenChange={setMobileViewMenuOpen}
-            />
-            <form
-              onSubmit={handleMobilePromptSubmit}
-              className="flex h-10 min-w-0 flex-1 items-center gap-1 rounded-xl border border-kumo-line bg-kumo-base pl-3 pr-1"
-            >
-              <input
-                type="text"
-                value={mobilePrompt}
-                onChange={event => setMobilePrompt(event.target.value)}
-                aria-label="Message the conversation"
-                placeholder="Ask for a change…"
-                className="min-w-0 flex-1 bg-transparent text-[14px] text-kumo-default outline-none placeholder:text-kumo-inactive"
-              />
-              <button
-                type="submit"
-                aria-label="Send message and open conversation"
-                disabled={!mobilePrompt.trim()}
-                className="grid h-8 w-8 flex-shrink-0 place-items-center rounded-lg bg-kumo-brand text-white transition-opacity disabled:opacity-35"
-              >
-                <ArrowUp size={16} weight="bold" />
-              </button>
-            </form>
-          </div>
           </div>
         </div>
 
         {showOutputRail && (
-          <WorkpiecePicker
-            gadgets={allGadgets}
-            selectedId={null}
-            agentEditingId={streamingActiveFile?.workpieceId ?? null}
-            hookedGadgetIds={hookedGadgetIds}
-            expanded={workpieceRailExpanded}
-            onExpandedChange={handleWorkpieceRailExpandedChange}
-            onSelect={handleSelectWorkpiece}
-            onRename={handleRenameWorkpiece}
-            pendingActivityCount={pendingActionsCount}
-            onOpenActivity={() => openActivity(pendingActionsCount > 0 ? 'review' : 'history')}
-          />
+          <div className="max-md:hidden">
+            <WorkpiecePicker
+              gadgets={allGadgets}
+              selectedId={null}
+              agentEditingId={streamingActiveFile?.workpieceId ?? null}
+              hookedGadgetIds={hookedGadgetIds}
+              expanded={workpieceRailExpanded}
+              onExpandedChange={handleWorkpieceRailExpandedChange}
+              onSelect={handleSelectWorkpiece}
+              onRename={handleRenameWorkpiece}
+              pendingActivityCount={pendingActionCount}
+              onOpenActivity={() => openActivity(pendingActionCount > 0 ? 'review' : 'history')}
+            />
+          </div>
         )}
-        </div>
-
       </div>
 
       {/* ═══ PREVIEW OVERLAY ══════════════════════════════════════════════════ */}
       {previewMode && (
-        <div className="absolute inset-x-0 bottom-0 bg-kumo-base z-10" style={{ top: visibleTopBarHeight }}>
+        <div className="absolute inset-x-0 bottom-0 bg-kumo-base z-10" style={{ top: TOPBAR_H }}>
           {selectedGadgetStub && (
             <GadgetUI
               key={selectedGadgetId}

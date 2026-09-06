@@ -1,17 +1,14 @@
-import { RpcTarget } from 'capnweb'
-import * as Y from 'yjs'
+import { RpcTarget, type RpcStub } from 'capnweb'
 import type {
-  CodeSubscriber,
-  CodeUpdate,
+  Overseer,
+  WorkpieceSummary,
+  WorkpiecesSubscriber,
   ConsoleLogEvent,
   ConsoleLogSubscriber,
 } from '@gadgets/workshop-shared/api'
 
 export type LocalDevFileMap = Record<string, string>
 
-// Keep individual Yjs updates comfortably below the Workshop's SQLite statement limit. JavaScript
-// string chunks can expand when encoded as UTF-8, so use a conservative character count.
-const LOCAL_DEV_INSERT_CHUNK_SIZE = 64 * 1024
 const LOCAL_DEV_MESSAGE_CHUNK_SIZE = 64 * 1024
 
 export function sendLocalDevFileMap(
@@ -68,52 +65,104 @@ export function localDevCallbackUrl(value: string | undefined): string | null {
   }
 }
 
-export function localDevFilesFromDoc(doc: Y.Doc, rootName: string): LocalDevFileMap {
-  return Object.fromEntries(
-    [...doc.getMap<Y.Text>(rootName)].map(([name, text]) => [name, text.toString()]),
-  )
-}
-
-export function replaceLocalDevFiles(doc: Y.Doc, rootName: string, files: LocalDevFileMap) {
-  const root = doc.getMap<Y.Text>(rootName)
-  for (const name of root.keys()) {
-    if (!(name in files)) doc.transact(() => root.delete(name), 'local-dev')
+/** Track Git heads and publish local files through a dedicated human-only chat. */
+export async function connectLocalDevCode(
+  overseer: Pick<RpcStub<Overseer>,
+    'subscribeToWorkpieces' | 'getCodeAtCommit' | 'newChat' | 'listChats' | 'submitCodeChange' | 'mergeChanges'>,
+  gadgetId: number,
+  onFiles: (files: LocalDevFileMap, initial: boolean) => void,
+  onError: (error: unknown) => void,
+) {
+  let disposed = false
+  let failed = false
+  let head: string | undefined
+  let files: LocalDevFileMap = {}
+  let chatId: number | undefined
+  let pending = Promise.resolve()
+  let ready = false
+  let resolveReady!: () => void
+  let rejectReady!: (error: unknown) => void
+  const initialized = new Promise<void>((resolve, reject) => {
+    resolveReady = resolve
+    rejectReady = reject
+  })
+  const fail = (error: unknown) => {
+    failed = true
+    rejectReady(error)
+    if (!disposed) onError(error)
   }
-  for (const [name, content] of Object.entries(files)) {
-    let text = root.get(name)
-    if (!text) {
-      text = new Y.Text()
-      const newText = text
-      doc.transact(() => {
-        root.set(name, newText)
-      }, 'local-dev')
+  class Subscriber extends RpcTarget implements WorkpiecesSubscriber {
+    entry(summary: WorkpieceSummary) {
+      if (summary.id !== gadgetId || !summary.commitId) return
+      const commitId = summary.commitId
+      pending = pending.then(async () => {
+        if (disposed || head === commitId) return
+        const result = await overseer.getCodeAtCommit(commitId)
+        if (disposed) return
+        files = Object.fromEntries(result.files)
+        head = commitId
+        onFiles(files, !ready)
+        ready = true
+      }).catch(fail)
     }
-    const target = text
-    if (target.toString() === content) continue
-    if (target.length > 0) doc.transact(() => target.delete(0, target.length), 'local-dev')
-    for (let offset = 0; offset < content.length; offset += LOCAL_DEV_INSERT_CHUNK_SIZE) {
-      const chunk = content.slice(offset, offset + LOCAL_DEV_INSERT_CHUNK_SIZE)
-      doc.transact(() => target.insert(offset, chunk), 'local-dev')
+    removed(id: number) {
+      if (id === gadgetId) fail(new Error('The linked Gadget was removed.'))
+    }
+    ready() {
+      pending = pending.then(() => {
+        if (!ready) throw new Error('The linked Gadget has no committed code.')
+        resolveReady()
+      }).catch(fail)
     }
   }
-}
-
-export class LocalDevCodeSubscriber extends RpcTarget implements CodeSubscriber {
-  constructor(
-    private doc: Y.Doc,
-    private onReady: () => void,
-    private onRemoteUpdate: () => void,
-  ) {
-    super()
+  const subscriber = new Subscriber()
+  const subscription = overseer.subscribeToWorkpieces(subscriber)
+  subscription.catch(fail)
+  try {
+    await initialized
+  } catch (error) {
+    subscription[Symbol.dispose]()
+    throw error
   }
-
-  update(update: CodeUpdate) {
-    Y.applyUpdateV2(this.doc, update.update, 'server')
-    this.onRemoteUpdate()
-  }
-
-  ready() {
-    this.onReady()
+  return {
+    replaceFiles(nextFiles: LocalDevFileMap) {
+      const operation = pending.then(async () => {
+        if (disposed || failed || !head) throw new Error('Reconnect the local Gadget session before sending files.')
+        const changes: [string, import('@gadgets/workshop-shared/code-change').FileChange][] = []
+        for (const name of Object.keys(files)) {
+          if (!Object.hasOwn(nextFiles, name)) changes.push([name, { remove: true }])
+        }
+        for (const [name, content] of Object.entries(nextFiles)) {
+          if (!Object.hasOwn(files, name) || files[name] !== content) changes.push([name, { set: content }])
+        }
+        if (!changes.length) return
+        const baseCommit = head
+        chatId ??= await overseer.newChat('Local Gadget development', null)
+        const chat = (await overseer.listChats()).find(entry => entry.id === chatId)
+        if (!chat) throw new Error('Local development chat is unavailable.')
+        await overseer.submitCodeChange(chatId, {
+          generation: chat.codeBase?.generation ?? 0,
+          revision: chat.codeBase?.revision ?? 0,
+          clientId: crypto.randomUUID(),
+          seq: 1,
+          pins: [{ gadgetId, baseCommit }],
+          change: { [gadgetId]: changes },
+        })
+        const result = await overseer.mergeChanges(chatId)
+        if (result.outcome !== 'merged') {
+          throw new Error('The Gadget changed in Workshop. Review the local development chat before reconnecting.')
+        }
+        files = { ...nextFiles }
+      })
+      // An uncertain write must not be recomposed or accepted again automatically. Keep the chat
+      // for review and stop this session; a reconnect fetches fresh committed state.
+      pending = operation.catch(fail)
+      return operation
+    },
+    [Symbol.dispose]() {
+      disposed = true
+      subscription[Symbol.dispose]()
+    },
   }
 }
 

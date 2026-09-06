@@ -1,18 +1,15 @@
 import { useCallback, useEffect, useRef } from 'react'
 import type { RpcStub } from 'capnweb'
-import * as Y from 'yjs'
 import type {
   ConsoleLogEvent,
   Overseer,
   WorkpieceSummary,
 } from '@gadgets/workshop-shared/api'
 import {
-  LocalDevCodeSubscriber,
+  connectLocalDevCode,
   LocalDevFileReceiver,
   LocalDevLogSubscriber,
   localDevCallbackUrl,
-  localDevFilesFromDoc,
-  replaceLocalDevFiles,
   sendLocalDevFileMap,
 } from './localDevSession'
 
@@ -43,7 +40,7 @@ export function useLocalDevSession({
 
   useEffect(() => {
     const safeCallback = localDevCallbackUrl(callback)
-    if (!safeCallback || !overseer || !workspaceId || !workspaceTitle || !workpiece?.filesRoot) return
+    if (!safeCallback || !overseer || !workspaceId || !workspaceTitle || !workpiece?.commitId) return
 
     let cancelled = false
     let cleanup: (() => void) | undefined
@@ -61,44 +58,28 @@ export function useLocalDevSession({
       })
       if (cancelled) return
 
-      const doc = new Y.Doc()
-      let initiallyReady = false
-      let updateQueued = Promise.resolve()
-      let remoteFilesTimer: ReturnType<typeof setTimeout> | undefined
-      const sendFiles = (type: 'ready' | 'remoteFiles') => sendLocalDevFileMap(send, type, {
-        workspaceId,
-        workspaceTitle: workspaceTitleRef.current,
-        gadgetId: workpiece.id,
-        gadgetTitle: workpieceTitleRef.current,
-      }, localDevFilesFromDoc(doc, workpiece.filesRoot!))
-      const codeSubscriber = new LocalDevCodeSubscriber(
-        doc,
-        () => {
-          initiallyReady = true
-          sendFiles('ready')
-        },
-        () => {
-          onCodeUpdateRef.current()
-          if (initiallyReady) {
-            if (remoteFilesTimer !== undefined) clearTimeout(remoteFilesTimer)
-            remoteFilesTimer = setTimeout(() => sendFiles('remoteFiles'), 75)
-          }
-        },
-      )
-      const updateHandler = (update: Uint8Array, origin: unknown) => {
-        if (origin !== 'local-dev') return
-        updateQueued = updateQueued.catch(() => {}).then(() => overseer.updateCode(update))
+      const code = await connectLocalDevCode(overseer, workpiece.id, (files, initial) => {
+        if (cancelled) return
+        sendLocalDevFileMap(send, initial ? 'ready' : 'remoteFiles', {
+          workspaceId,
+          workspaceTitle: workspaceTitleRef.current,
+          gadgetId: workpiece.id,
+          gadgetTitle: workpieceTitleRef.current,
+        }, files)
+        onCodeUpdateRef.current()
+      }, caught => {
+        send({ type: 'error', message: caught instanceof Error ? caught.message : String(caught) })
+      })
+      if (cancelled) {
+        code[Symbol.dispose]()
+        return
       }
-      doc.on('updateV2', updateHandler)
-
       const fileReceiver = new LocalDevFileReceiver()
       const messageHandler = async (event: MessageEvent) => {
         try {
-          const message = JSON.parse(String(event.data))
-          const files = fileReceiver.receive(message)
+          const files = fileReceiver.receive(JSON.parse(String(event.data)))
           if (files) {
-            replaceLocalDevFiles(doc, workpiece.filesRoot!, files)
-            await updateQueued
+            await code.replaceFiles(files)
             send({ type: 'filesApplied' })
           }
         } catch (caught) {
@@ -106,36 +87,30 @@ export function useLocalDevSession({
         }
       }
       socket.addEventListener('message', messageHandler)
-
-      const codeSubscription = await overseer.subscribeToCode(codeSubscriber)
-      if (cancelled) {
-        codeSubscription[Symbol.dispose]()
-        doc.destroy()
-        return
+      cleanup = () => {
+        socket.removeEventListener('message', messageHandler)
+        code[Symbol.dispose]()
       }
       const logSubscriber = new LocalDevLogSubscriber(log => send({
         type: 'log', source: 'server', timestamp: log.timestamp, level: log.level, message: log.message,
       }))
       const logSubscription = await overseer.subscribeToConsoleLogs(logSubscriber)
       if (cancelled) {
-        codeSubscription[Symbol.dispose]()
+        cleanup?.()
         logSubscription[Symbol.dispose]()
-        doc.destroy()
         return
       }
 
+      const cleanupCode = cleanup
       cleanup = () => {
-        if (remoteFilesTimer !== undefined) clearTimeout(remoteFilesTimer)
-        socket.removeEventListener('message', messageHandler)
-        doc.off('updateV2', updateHandler)
-        codeSubscription[Symbol.dispose]()
+        cleanupCode()
         logSubscription[Symbol.dispose]()
-        doc.destroy()
       }
     }
 
     void connect().catch(caught => {
       console.error('Local Gadget CLI connection failed:', caught)
+      cleanup?.()
       socket.close()
     })
 
@@ -145,7 +120,7 @@ export function useLocalDevSession({
       if (socketRef.current === socket) socketRef.current = null
       socket.close()
     }
-  }, [callback, overseer, workspaceId, workpiece?.id, workpiece?.filesRoot])
+  }, [callback, overseer, workspaceId, workpiece?.id])
 
   return useCallback((log: ConsoleLogEvent) => {
     const socket = socketRef.current

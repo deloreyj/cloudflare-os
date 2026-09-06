@@ -2,9 +2,10 @@ import type { GatekeeperVendorInfo } from '@gadgets/workshop-shared/api'
 
 type VendorEntry = Pick<GatekeeperVendorInfo, 'id' | 'description' | 'supportedResources'>
 
-// Auto-provisioned vendors are single-account capabilities. They belong in the Available section
-// only when listAddableGatekeepers() says this user may opt in; the ordinary vendor list represents
-// connectors that can start an interactive account flow (and may support multiple accounts).
+/**
+ * Return interactive vendors and the auto-provisioned vendors this user may opt into.
+ * The addable list is authoritative for single-account capabilities.
+ */
 export function availableGatekeeperVendors(
   vendors: VendorEntry[],
   addable: GatekeeperVendorInfo[],
@@ -19,6 +20,7 @@ export function availableGatekeeperVendors(
   ]
 }
 
+/** Whether this user may opt into the vendor without an OAuth connection. */
 export function isAddableGatekeeper(
   addable: GatekeeperVendorInfo[],
   vendorId: string,

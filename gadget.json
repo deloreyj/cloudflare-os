@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "workshop": "https://os.delorey.app",
+  "build": {
+    "command": "pnpm build",
+    "watchCommand": "pnpm dev",
+    "outputDirectory": ".gadget/dist",
+    "requiredFiles": [
+      "client.js",
+      "server.js"
+    ]
+  },
+  "workspaceId": "78737d9dfd9ce4055c69535a470888cc625b0d3eb58e22c7daab3104e6330dd6",
+  "gadgetId": 3
+}

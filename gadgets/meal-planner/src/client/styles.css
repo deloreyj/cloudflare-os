@@ -1,0 +1,574 @@
+:root {
+  color-scheme: light;
+  --bg: #f7f3ea;
+  --surface: #fffdf8;
+  --surface-subtle: #f0ece3;
+  --text: #20221d;
+  --text-secondary: #6f7068;
+  --brand: #234b3b;
+  --border: #dedbd2;
+  --danger: #a4493d;
+  --warning: #80571f;
+  --color-kumo-brand: var(--brand);
+  --color-kumo-base: var(--surface);
+  --color-kumo-control: var(--surface);
+  --color-kumo-normal: var(--text);
+}
+* {
+  box-sizing: border-box;
+}
+html,
+body,
+#root {
+  margin: 0;
+  min-height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: Arial, Helvetica, sans-serif;
+  font-size: 15px;
+  line-height: 1.45;
+}
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+button,
+a,
+input,
+select,
+textarea {
+  touch-action: manipulation;
+}
+button {
+  cursor: pointer;
+}
+button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 3px;
+}
+button {
+  color: inherit;
+}
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+h1 {
+  font:
+    500 30px/1.15 Georgia,
+    "Times New Roman",
+    serif;
+  letter-spacing: -0.6px;
+}
+h2 {
+  font-size: 18px;
+  font-weight: 600;
+}
+h3 {
+  font-size: 18px;
+  font-weight: 600;
+  margin: 28px 0 12px;
+}
+small,
+.muted {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+small {
+  display: block;
+}
+.muted {
+  margin: 14px 0;
+}
+.app {
+  max-width: 640px;
+  margin: auto;
+  padding: 28px 16px calc(100px + env(safe-area-inset-bottom));
+  min-height: 100dvh;
+}
+.page-header,
+.header-actions,
+.sheet-header,
+.section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.page-header {
+  margin-bottom: 28px;
+}
+.header-actions button {
+  min-width: 44px;
+  min-height: 44px;
+}
+.household {
+  background: none;
+  border: 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.week-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 4px 0 16px;
+}
+.week-nav button {
+  width: 44px;
+  height: 44px;
+}
+.week-days {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+}
+.week-days button {
+  background: none;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  padding: 8px 0 2px;
+  min-height: 76px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+.week-days button.selected {
+  border-bottom-color: var(--brand);
+}
+.week-days button > span:first-child {
+  text-transform: uppercase;
+  font-size: 11px;
+  letter-spacing: 1px;
+  color: var(--text-secondary);
+}
+.week-days strong {
+  font-size: 18px;
+  font-weight: 500;
+}
+.day-dot {
+  height: 10px;
+  font-size: 17px;
+  line-height: 10px;
+  color: var(--brand);
+}
+.day-content {
+  margin-top: 36px;
+}
+.day-content h2 {
+  font-size: 18px;
+  margin-bottom: 24px;
+}
+.day-content h2:first-letter {
+  text-transform: uppercase;
+}
+.meal-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  text-align: left;
+  min-height: 70px;
+  width: 100%;
+  background: none;
+  border: 0;
+  padding: 12px 0 20px;
+}
+.meal-entry > span {
+  font-size: 18px;
+  line-height: 1.4;
+}
+.text-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  text-align: left;
+  min-height: 54px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: none;
+  padding: 12px 0;
+  font-size: 16px;
+}
+.text-row small {
+  margin-top: 3px;
+}
+.add-row {
+  color: var(--brand);
+  border: 0;
+}
+.recipe-list {
+  margin-top: 20px;
+}
+.bottom-nav {
+  position: fixed;
+  bottom: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 100%;
+  max-width: 640px;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  background: var(--bg);
+  border-top: 1px solid var(--border);
+  padding: 10px 8px calc(10px + env(safe-area-inset-bottom));
+  z-index: 10;
+}
+.bottom-nav a {
+  color: var(--text-secondary);
+  text-decoration: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 48px;
+  font-size: 12px;
+}
+.bottom-nav a[aria-current="page"] {
+  color: var(--brand);
+  font-weight: 700;
+}
+.bottom-sheet {
+  position: fixed !important;
+  inset: auto 0 0 !important;
+  margin: 0 auto !important;
+  transform: none !important;
+  width: 100% !important;
+  max-width: 640px !important;
+  max-height: 90dvh !important;
+  overflow: auto !important;
+  border: 0 !important;
+  border-radius: 18px 18px 0 0 !important;
+  padding: 20px 16px calc(20px + env(safe-area-inset-bottom)) !important;
+  background: var(--surface) !important;
+  color: var(--text) !important;
+  box-shadow: none !important;
+  animation: sheet-in 0.2s ease-out;
+}
+.sheet-header {
+  margin-bottom: 24px;
+  align-items: flex-start;
+}
+.sheet-header h2 {
+  font:
+    500 24px/1.25 Georgia,
+    serif;
+  max-width: 85%;
+}
+.sheet-header button {
+  flex-shrink: 0;
+  min-width: 44px;
+  min-height: 44px;
+  margin-top: -8px;
+}
+.overline {
+  text-transform: uppercase;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 1.7px;
+  margin: 28px 0 12px;
+  color: var(--text-secondary);
+}
+.product-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 64px;
+  width: 100%;
+  padding: 8px 0;
+  text-align: left;
+  border: 0;
+  background: none;
+}
+.product-image {
+  width: 44px;
+  height: 44px;
+  display: block;
+  flex-shrink: 0;
+  background: var(--surface-subtle);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.product-image.selection {
+  width: 68px;
+  height: 68px;
+}
+.product-image img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.row-copy {
+  flex: 1;
+  min-width: 0;
+}
+.row-title {
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 1.35;
+  display: block;
+}
+.row-copy small {
+  margin-top: 4px;
+}
+.row-end {
+  font-size: 14px;
+  flex-shrink: 0;
+  max-width: 90px;
+  text-align: right;
+}
+.quantity-fields {
+  display: flex;
+  gap: 12px;
+  margin: 16px 0;
+}
+.quantity-fields > div {
+  flex: 1;
+}
+select,
+textarea {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  min-height: 44px;
+  color: var(--text);
+  max-width: 100%;
+}
+textarea {
+  width: 100%;
+  margin-top: 12px;
+}
+details {
+  margin-top: 20px;
+}
+summary {
+  cursor: pointer;
+  min-height: 44px;
+  padding: 10px 0;
+}
+.sticky-action {
+  position: sticky;
+  bottom: -1px;
+  background: var(--surface);
+  padding: 16px 0 4px;
+  margin-top: 16px;
+}
+.sticky-action button,
+.checkout-link {
+  min-height: 48px;
+  width: 100%;
+  background: var(--brand);
+  color: #fff;
+  border-radius: 8px;
+}
+.shopping-section .sticky-action {
+  position: static;
+  background: var(--bg);
+}
+.shopping-section {
+  margin: 32px 0 40px;
+}
+.section-heading .overline {
+  margin: 0;
+}
+.shopping-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.shopping-row > button {
+  flex-shrink: 0;
+}
+.shopping-product {
+  flex: 1;
+  min-width: 0;
+}
+.shopping-row.checked .row-title {
+  text-decoration: line-through;
+  color: var(--text-secondary);
+}
+.resolve {
+  border: 0;
+  background: none;
+  display: block;
+  margin-left: 56px;
+  padding: 0 0 8px;
+  min-height: 44px;
+  text-align: left;
+  font-size: 13px;
+  color: var(--brand);
+}
+.warning {
+  color: var(--warning);
+}
+.aisle {
+  font-size: 14px;
+  margin: 22px 0 8px;
+  color: var(--text-secondary);
+}
+.variant-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 52px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+}
+.variant-row span:first-of-type {
+  flex: 1;
+}
+.variant-row input {
+  accent-color: var(--brand);
+  width: 18px;
+  height: 18px;
+}
+.prepared-detail-image {
+  width: 100%;
+  max-height: 240px;
+  object-fit: cover;
+  border-radius: 8px;
+  margin-bottom: 16px;
+}
+.stepper {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+}
+.stepper button {
+  min-width: 44px;
+  min-height: 44px;
+}
+.instructions {
+  white-space: pre-wrap;
+}
+.error {
+  color: var(--danger);
+  padding: 12px 0;
+}
+.danger {
+  color: var(--danger);
+}
+.checkout-link {
+  display: block;
+  text-decoration: none;
+  text-align: center;
+  padding: 14px;
+  margin-top: 24px;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+@keyframes sheet-in {
+  from {
+    translate: 0 24px;
+    opacity: 0;
+  }
+  to {
+    translate: 0 0;
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *:before,
+  *:after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+@media (min-width: 640px) {
+  .app {
+    padding-top: 40px;
+  }
+  .bottom-sheet {
+    max-height: 85dvh !important;
+  }
+  .day-content {
+    margin-top: 40px;
+  }
+}
+/* Kumo's centered dialog uses the individual translate property, separate from transform. */
+.bottom-sheet {
+  translate: none !important;
+}
+.sticky-action button * {
+  color: inherit !important;
+}
+.bottom-sheet {
+  z-index: 100 !important;
+}
+
+.delivery-fields { display: grid; gap: 16px; margin: 16px 0 8px; }
+.delivery-fields label { display: grid; gap: 8px; font-size: 13px; }
+.delivery-fields input { width: 100%; min-height: 44px; font-size: 16px; }
+.delivery-fields > button { justify-self: start; min-height: 44px; }
+
+/* App-owned control styles override Kumo's layered defaults consistently. */
+.mesa-button {
+  min-height: 44px;
+  border-radius: 10px;
+  padding: 10px 16px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  box-shadow: none;
+}
+.mesa-button--primary, .sticky-action .mesa-button--primary {
+  background: var(--brand);
+  color: #fff;
+  border-color: var(--brand);
+}
+.mesa-button--secondary, .mesa-button--ghost, .sticky-action .mesa-button--secondary {
+  background: var(--surface);
+  color: var(--text);
+  border-color: #c8c8bc;
+}
+.mesa-button * { color: inherit; }
+.mesa-button:not(:disabled):hover { filter: brightness(.94); }
+.mesa-button:disabled { opacity: 1; background: #e4e2db; border-color: #d3d1c8; color: #76766d; }
+.header-actions .mesa-button, .week-nav .mesa-button, .sheet-header .mesa-button { padding: 10px; }
+.household { border: 1px solid #c8c8bc; border-radius: 10px; background: var(--surface); color: var(--text); padding: 8px 12px; }
+.week-days { gap: 4px; }
+.week-days button { border: 1px solid var(--border); border-radius: 10px; background: var(--surface); min-height: 70px; }
+.week-days button.selected { background: var(--brand); border-color: var(--brand); color: #fff; }
+.week-days button.selected > span:first-child, .week-days button.selected .day-dot { color: #fff; }
+.week-days button:not(.selected):hover { background: var(--surface-subtle); }
+.day-content { margin-top: 24px; }
+.day-content h2 { margin-bottom: 16px; }
+.dinner-empty { padding: 20px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); display: grid; gap: 16px; }
+.dinner-empty h3 { margin: 0 0 4px; font-size: 18px; }
+.dinner-empty p { color: var(--text-secondary); font-size: 14px; }
+.dinner-empty .mesa-button { width: 100%; min-height: 48px; }
+.text-row { padding: 14px 12px; border: 1px solid var(--border); border-radius: 10px; margin: 8px 0; background: var(--surface); gap: 8px; }
+button.text-row::after, button.meal-entry::after { content: "›"; margin-left: auto; color: var(--text-secondary); font-size: 22px; }
+button.text-row:hover, button.product-row:hover, button.meal-entry:hover { background: var(--surface-subtle); }
+.other-meal { width: auto; min-height: 44px; font-size: 14px; margin-top: 12px; color: var(--brand); background: transparent; border-color: transparent; text-decoration: underline; text-underline-offset: 4px; }
+.other-meal::after { display: none; }
+.meal-entry { position: relative; padding: 14px 36px 14px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; margin-bottom: 10px; }
+button.meal-entry::after { position: absolute; right: 14px; top: 22px; }
+button.product-row { border: 1px solid var(--border); border-radius: 10px; padding: 10px; margin: 8px 0; }
+.bottom-nav a { border-radius: 10px; }
+.bottom-nav a[aria-current="page"] { background: #e3ede5; }
+.confirm-actions { display: flex; gap: 10px; }
+.sticky-action .delete-action { background: #923d32; border-color: #923d32; color: #fff; }
+input, select, textarea { font-size: 16px; }
+.confirm-actions .mesa-button { width: auto; min-width: 0; flex: 1 1 0; }
+/* Use the app's flat action colors instead of Kumo's decorative gradient layer. */
+.mesa-button > span[aria-hidden="true"] { display: none; }

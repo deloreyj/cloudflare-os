@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {build} from 'vite';
-import {pruneKumoCss} from '../scripts/prune-kumo-css.mjs';
+import {pruneKumoCss} from '../src/prune-kumo-css.mjs';
 
 // Exercise the real minified output and module graph, including component-only
 // classes and dynamic states that are absent from the initial app markup.

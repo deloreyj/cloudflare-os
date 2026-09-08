@@ -44,3 +44,6 @@ wrangler.dev.jsonc
 .dev.vars.*
 **/.dev.vars
 **/.dev.vars.*
+
+# Local gadget build output and pairing state
+gadgets/*/.gadget/

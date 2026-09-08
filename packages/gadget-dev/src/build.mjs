@@ -1,10 +1,12 @@
+#!/usr/bin/env node
 import { rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { build } from "vite";
-import { clientConfig, serverConfig } from "../vite.config.mjs";
+import { pathToFileURL } from "node:url";
+const { clientConfig, serverConfig } = await import(pathToFileURL(resolve(process.cwd(), "vite.config.mjs")).href);
 
 const watch = process.argv.includes("--watch");
-await rm(resolve(import.meta.dirname, "../.gadget/dist"), { recursive: true, force: true });
+await rm(resolve(process.cwd(), ".gadget/dist"), { recursive: true, force: true });
 
 const withWatch = config => watch
   ? { ...config, build: { ...config.build, watch: {} } }

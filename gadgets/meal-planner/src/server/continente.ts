@@ -1,7 +1,7 @@
 import type {
   ProductDetails,
   ProductSummary,
-} from "../../../cloudflare-os-release/packages/gatekeeper-continente/src/types";
+} from "@gadgets/gatekeeper-continente/types";
 import type { Product } from "../shared/api";
 
 /** Converts retailer metadata into the app's product model, without guessing variable-weight packages. */

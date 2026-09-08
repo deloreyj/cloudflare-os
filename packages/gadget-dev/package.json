@@ -4,14 +4,22 @@
   "private": true,
   "type": "module",
   "bin": {
-    "gadget": "./src/cli.mjs"
+    "gadget": "./src/cli.mjs",
+    "gadget-build": "./src/build.mjs"
   },
   "scripts": {
-    "build": "node --check src/cli.mjs && node --check src/project.mjs && node --check src/secure-tunnel.mjs",
+    "build": "node --check src/cli.mjs && node --check src/project.mjs && node --check src/secure-tunnel.mjs && node --check src/build.mjs && node --check src/vite.mjs",
     "types:check": "node --check src/cli.mjs && node --check src/project.mjs && node --check src/secure-tunnel.mjs",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "ws": "8.21.1"
+    "ws": "8.21.1",
+    "vite": "catalog:",
+    "@vitejs/plugin-react": "^5.2.0",
+    "purgecss": "^8.0.0"
+  },
+  "exports": {
+    "./vite": "./src/vite.mjs",
+    "./prune-kumo-css": "./src/prune-kumo-css.mjs"
   }
 }

@@ -79,3 +79,32 @@ continue to flow back to the CLI through the workpiece subscription.
 - Gadget RPC calls are not HTTP requests, so browser network tools do not expose them as ordinary
   fetch traffic. Local source access, terminal logs, and live preview cover the primary edit/debug
   loop; an RPC inspector can be added separately.
+
+## Shared builds for workspace gadgets
+
+Applications under `gadgets/*` can depend on `@gadgets/dev` with `workspace:*`.
+Export the two configurations from their `vite.config.mjs`:
+
+```js
+import { createGadgetBuild } from '@gadgets/dev/vite';
+export const { clientConfig, serverConfig } = createGadgetBuild({
+  root: import.meta.dirname,
+  pruneCss: true, // opt in only when bundling Kumo standalone CSS
+});
+```
+
+Run `gadget-build` for a build or `gadget-build --watch` for rebuilds. It produces
+`.gadget/dist/client.js` and `server.js`; the client is an application build and
+server exports are retained. Both outputs enforce the Workshop's 524,288 UTF-16
+code-unit limit. Optional Kumo pruning scans bundled dependencies and preserves
+interaction states; it never prunes application CSS.
+
+The existing `gadget dev` command starts the configured watcher, pairs with the
+Workshop, syncs compiled files, streams logs, and opens the sandbox preview.
+Uncompiled source stays in Git. `gadget pull` retrieves runtime files into the
+configured output directory, not into the TypeScript source tree.
+
+Builds and tests never publish anything. `gadget push` explicitly updates only the
+linked gadget. Updating an existing blueprint remains a separate Workshop action.
+Standalone templates remain self-contained; they do not require this private
+workspace package to be available from a public registry.

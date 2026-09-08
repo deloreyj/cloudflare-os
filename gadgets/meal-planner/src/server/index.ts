@@ -147,7 +147,7 @@ const DEFAULT_MEALS: Meal[] = [
 import type {
   ContinenteCatalog,
   ContinenteCart,
-} from "../../../cloudflare-os-release/packages/gatekeeper-continente/src/types";
+} from "@gadgets/gatekeeper-continente/types";
 interface Env {
   REVOLUTION_FOOD?: PreparedMealProvider;
   CONTINENTE?: RpcStub<ContinenteCatalog & RpcTarget>;

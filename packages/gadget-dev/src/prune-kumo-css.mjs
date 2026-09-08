@@ -1,7 +1,7 @@
 import { PurgeCSS } from "purgecss";
 
-// Scan dependency code as well as our TSX, so component variants are retained even
-// when they are not visible in the initial screen. Never prune the app stylesheet.
+/** Scan bundled dependency code to retain component variants and interaction states.
+ * Never prune the application stylesheet. */
 export function pruneKumoCss() {
   return {
     name: "prune-kumo-css",
@@ -27,7 +27,7 @@ export function pruneKumoCss() {
           }
         };
         visit(this.parse(chunk.code));
-        for (const literal of literals.sort((a, b) => b.start - a.start)) {
+        for (const literal of literals.toSorted((a, b) => b.start - a.start)) {
           const [result] = await new PurgeCSS().purge({
             content,
             css: [{ raw: literal.value }],

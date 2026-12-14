@@ -624,6 +624,7 @@ export default function GadgetEditor() {
   const [mobilePromptRequest, setMobilePromptRequest] = useState<{ id: number; text: string } | null>(null)
   const mobilePromptRequestIdRef = useRef(0)
   const mobileMenuButtonRef = useRef<HTMLButtonElement>(null)
+  const mobileActionsButtonRef = useRef<HTMLButtonElement>(null)
 
   const enterGadgetFullscreen = useCallback(() => {
     if (window.location.hash !== '#fullscreen') {
@@ -2118,7 +2119,7 @@ export default function GadgetEditor() {
                   prev?.workspaceId === workspaceMute.workspaceId ? { ...prev, mute } : prev)}
               />
             )}
-            <ReportFeedbackItem context={reportContext} opener={mobileMenuButtonRef} />
+            <ReportFeedbackItem context={reportContext} opener={mobileActionsButtonRef} />
             {selectedWorkpieceSummary?.type !== 'worktree' && (
               <>
                 <DropdownMenu.Item
@@ -2169,7 +2170,7 @@ export default function GadgetEditor() {
   const mobileWorkspaceActions = (
     <DropdownMenu>
           <DropdownMenu.Trigger render={
-            <button type="button" aria-label="Workspace actions" className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-kumo-subtle hover:bg-kumo-tint">
+            <button type="button" ref={mobileActionsButtonRef} aria-label="Workspace actions" className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-kumo-subtle hover:bg-kumo-tint">
               <DotsThree size={22} weight="bold" />
             </button>
           } />
@@ -2179,8 +2180,15 @@ export default function GadgetEditor() {
         </DropdownMenu>
   )
 
+  // Which view the phone layout shows. Delorey's menu-based navigation has no tab strip to mark
+  // with aria-current, so the editor states it here.
+  const mobileView = !showFullEditor ? 'chat'
+    : paneShowsActivity ? 'activity'
+    : activeTab === 'app' ? 'preview'
+    : activeTab
+
   return (
-    <div className="relative flex h-full flex-col overflow-hidden bg-kumo-base">
+    <div className="relative flex h-full flex-col overflow-hidden bg-kumo-base" data-mobile-view={mobileView}>
       {/* ═══ TOP BAR ════════════════════════════════════════════════════════════ */}
       <div
         className={`${mobilePreviewActive ? 'hidden md:flex' : 'flex'} relative items-center justify-between px-4 sm:px-6 backdrop-blur-md border-b border-kumo-line flex-shrink-0 gap-3`}

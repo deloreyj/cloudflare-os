@@ -215,6 +215,18 @@ function catalogModel(provider: AiModelProvider, modelId: string): Model<Api> | 
   return catalog && Object.hasOwn(catalog, modelId) ? catalog[modelId] : undefined;
 }
 
+// pi's entry for a model of the direct path: its own or, while pi has none, the entry of the model
+// SUGGESTED_MODELS says it behaves like, under its own ID and name. The catalog names a sibling
+// priced as the model is, so the cost is borrowed too.
+function directCatalogModel(config: AiModelConfig): Model<Api> | undefined {
+  let own = catalogModel(config.provider, config.model);
+  if (own) return own;
+  let suggested = SUGGESTED_MODELS[config.provider]?.[config.model];
+  let like = suggested?.behavesLike === undefined
+      ? undefined : catalogModel(config.provider, suggested.behavesLike);
+  return like && { ...like, id: config.model, name: suggested!.name };
+}
+
 /** Whether the model runtime (pi's catalog) has an entry for `modelId` under `provider`. */
 export function isRuntimeModel(provider: AiModelProvider, modelId: string): boolean {
   return catalogModel(provider, modelId) !== undefined;
@@ -233,8 +245,10 @@ type CatalogEntry = Pick<Model<Api>, "id"> & Partial<Pick<Model<Api>,
 function gatewayCatalogModel(config: AiModelConfig): CatalogEntry | undefined {
   let own = catalogModel(config.provider, config.model);
   if (own) return own;
-  let like = config.behavesLike === undefined
-      ? undefined : catalogModel(config.provider, config.behavesLike);
+  // A catalog model newer than pi says itself what it behaves like, unless its config says.
+  let behavesLike = config.behavesLike ??
+      SUGGESTED_MODELS[config.provider]?.[config.model]?.behavesLike;
+  let like = behavesLike === undefined ? undefined : catalogModel(config.provider, behavesLike);
   if (!like && !config.capabilities) return undefined;
   // The models Anthropic may answer with in the other one's place are not flags: they would have
   // this model answered by them, at their prices.
@@ -1014,7 +1028,7 @@ function directAuth(config: AiModelConfig, keyHeader: string): Pick<HandleArgs, 
 
 // Direct provider access using the credentials in the model config itself (no AI Gateway).
 function getModelDirect(config: AiModelConfig, sessionAffinity?: string): ModelHandle {
-  const catalog = catalogModel(config.provider, config.model);
+  const catalog = directCatalogModel(config);
   const window = modelTokenWindow(config, catalog);
   switch (config.provider) {
     case "anthropic":

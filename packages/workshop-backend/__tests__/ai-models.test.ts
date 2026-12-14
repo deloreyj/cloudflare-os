@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  SUGGESTED_MODELS, type AiChatAuthorInfo, type AiModelConfig, type BuiltInReasoning,
+  SUGGESTED_MODELS, WORKERS_AI_OUTPUT_LIMIT, type AiChatAuthorInfo, type AiModelConfig, type BuiltInReasoning,
 } from "@gadgets/workshop-shared/api";
 import {
   type AssistantMessage, type ClassifierContext, type Message, type ToolResultMessage,
@@ -9,6 +9,8 @@ import {
 import { Type } from "typebox";
 import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
 import { OPENAI_MODELS } from "@earendil-works/pi-ai/providers/openai.models";
+import { CLOUDFLARE_WORKERS_AI_MODELS }
+  from "@earendil-works/pi-ai/providers/cloudflare-workers-ai.models";
 import { serializeAdminConfig } from "../src/admin-config.js";
 import { DEFAULT_ADMIN_CONFIG, type AdminConfig } from "../src/storage-schema/admin-settings-storage.js";
 import { zeroUsage } from "../src/ai-invoke.js";
@@ -588,6 +590,7 @@ describe("getModel direct routing (no gateway)", () => {
     ["anthropic", "claude-fable-5-2", "Claude Fable 5.2", 1_000_000],
     ["openai", "gpt-6.2-sol", "GPT-6.2 Sol", 1_050_000],
     ["openai", "gpt-6.1-sol", "GPT-6.1 Sol", 1_050_000],
+    ["openai", "gpt-6.1-terra", "GPT-6.1 Terra", 1_050_000],
     ["openai", "gpt-6-astra", "GPT-6 Astra", 1_050_000],
     ["openai", "gpt-6-sol", "GPT-6 Sol", 1_050_000],
     ["openai", "gpt-6-luna", "GPT-6 Luna", 1_050_000],
@@ -617,6 +620,29 @@ describe("getModel direct routing (no gateway)", () => {
       : { supportsExplicitPromptCacheMode: true });
   });
 
+  // Catalog models newer than pi run with the flags and cost of the sibling they behave like.
+  it.each([
+    ["openai", "gpt-6.3-astra", "GPT-6.3 Astra", "gpt-6.2-astra", 128_000],
+    ["cloudflare", "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+      "DeepSeek V4.1 Flash 1214 (Workers AI)", "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+      WORKERS_AI_OUTPUT_LIMIT],
+  ] as const)("runs %s model %s, which pi does not know, like its sibling",
+      (provider, model, name, sibling, maxTokens) => {
+    expect(isRuntimeModel(provider, model)).toBe(false);
+    const like = provider === "openai"
+        ? OPENAI_MODELS[sibling as keyof typeof OPENAI_MODELS]
+        : CLOUDFLARE_WORKERS_AI_MODELS[sibling as keyof typeof CLOUDFLARE_WORKERS_AI_MODELS];
+    expect(like).toBeDefined();
+    const handle = getModel(env({ CF_AI_GATEWAY: undefined }), {
+      provider, model, apiToken: "direct-api-token", accountId: "account",
+    }, INITIATOR);
+    expect(handle.model).toMatchObject({
+      id: model, name, maxTokens, reasoning: true, input: like.input, cost: like.cost,
+    });
+    expect(gatewayReasoningLevels(provider, model))
+        .toEqual(gatewayReasoningLevels(provider, sibling));
+  });
+
   it.each(["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"])(
       "keeps quick requests valid for %s", async (model) => {
     const handle = getModel(env({ CF_AI_GATEWAY: undefined }), {
@@ -642,7 +668,7 @@ describe("getModel direct routing (no gateway)", () => {
   });
 
   // pi maps these models' "off" thinking level to nothing, since they can't turn reasoning off.
-  it.each(["gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-sol"])(
+  it.each(["gpt-6.3-astra", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-sol"])(
       "does not try to disable reasoning for %s", async (model) => {
     const handle = getModel(env({ CF_AI_GATEWAY: undefined }), {
       provider: "openai",
@@ -1142,6 +1168,7 @@ describe("gateway model reasoning levels", () => {
     ["openai", "gpt-6.2-sol", LOW_TO_MAX],
     ["openai", "gpt-6.1-sol", LOW_TO_MAX],
     ["openai", "gpt-6-astra", LOW_TO_MAX],
+    ["openai", "gpt-6.1-terra", ["off", ...LOW_TO_MAX]],
     ["openai", "gpt-6-sol", ["off", ...LOW_TO_MAX]],
     ["openai", "gpt-6-luna", ["off", ...LOW_TO_MAX]],
     ["openai", "gpt-5.6-sol", ["off", ...LOW_TO_MAX]],
@@ -1154,6 +1181,9 @@ describe("gateway model reasoning levels", () => {
     ["cloudflare", "@cf/zai-org/glm-5.3-flash", ["low", "high", "max"]],
     ["cloudflare", "@cf/deepseek-ai/deepseek-v4-pro-0813", ["off", "high", "max"]],
     ["cloudflare", "@cf/deepseek-ai/deepseek-v4.1-flash-1017", ["off", "high", "max"]],
+    // Not in pi's catalog yet: each borrows the levels of the model it behaves like.
+    ["cloudflare", "@cf/deepseek-ai/deepseek-v4.1-flash-1214", ["off", "high", "max"]],
+    ["openai", "gpt-6.3-astra", LOW_TO_MAX],
     ["cloudflare", "@cf/zai-org/glm-5.3", ["low", "high", "max"]],
     // Models pi does not know: one that is assumed to reason takes the levels every such model
     // has, and a Workers AI one is assumed not to.
@@ -1182,6 +1212,8 @@ describe("gateway model reasoning levels", () => {
     ["openai", "gpt-6-sol", "medium"],
     ["openai", "gpt-6-luna", "medium"],
     ["openai", "gpt-6-astra", "medium"],
+    ["openai", "gpt-6.3-astra", "medium"],
+    ["openai", "gpt-6.1-terra", "medium"],
     ["openai", "gpt-5.6-sol", "medium"],
     ["openai", "gpt-5.6-luna", "medium"],
     ["openai", "gpt-5.6-terra", "medium"],
@@ -1192,6 +1224,7 @@ describe("gateway model reasoning levels", () => {
     ["cloudflare", "@cf/zai-org/glm-5.3-flash", null],
     ["cloudflare", "@cf/deepseek-ai/deepseek-v4-pro-0813", null],
     ["cloudflare", "@cf/deepseek-ai/deepseek-v4.1-flash-1017", null],
+    ["cloudflare", "@cf/deepseek-ai/deepseek-v4.1-flash-1214", null],
     ["cloudflare", "@cf/zai-org/glm-5.3", null],
     ["cloudflare", "@cf/cloudflare/clef", null],
     ["cloudflare", "@cf/cloudflare/clef-flash", null],

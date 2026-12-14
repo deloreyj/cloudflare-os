@@ -5418,6 +5418,13 @@ type SuggestedModel = {
    */
   hidden?: true;
 
+  /**
+   * The ID of a model of the same provider that the model runtime knows, whose runtime flags this
+   * one borrows while the runtime has no entry for its own ID (see GatewayModel.behavesLike). Set
+   * on a model newer than the runtime's catalog; a runtime that learns the model takes over.
+   */
+  behavesLike?: string;
+
   /** The model's kind; absent means `"language"`. */
   kind?: ModelKind;
 };
@@ -5437,10 +5444,17 @@ const SUGGESTED_MODEL_CATALOG = {
     },
   },
   "cloudflare": {
-    // First, so that it is the Workers AI model a deployment defaults to.
+    // First, so that it is the Workers AI model a deployment defaults to. pi does not know 1214
+    // yet; it is served like 1017, which Workers AI aliases to 1214 from 28 December 2026.
+    // https://developers.cloudflare.com/changelog/post/2026-12-14-deepseek-v4.1-flash-1214-workers-ai/
+    "@cf/deepseek-ai/deepseek-v4.1-flash-1214": {
+      name: "DeepSeek V4.1 Flash 1214 (Workers AI)", contextWindow: 1048576,
+      outputLimit: WORKERS_AI_OUTPUT_LIMIT,
+      behavesLike: "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+    },
     "@cf/deepseek-ai/deepseek-v4.1-flash-1017": {
       name: "DeepSeek V4.1 Flash (Workers AI)", contextWindow: 1048576,
-      outputLimit: WORKERS_AI_OUTPUT_LIMIT,
+      outputLimit: WORKERS_AI_OUTPUT_LIMIT, hidden: true,
     },
     "@cf/moonshotai/kimi-k2.7-code": {
       name: "Kimi K2.7 Code (Workers AI)", contextWindow: 262144,
@@ -5478,8 +5492,18 @@ const SUGGESTED_MODEL_CATALOG = {
   "openai": {
     // pi's GPT-6 catalog reports a 272K window, but these models support 1.05M. Use 272K as the
     // preferred compaction budget, not as the hard context limit.
+    // pi 1.6 does not know GPT-6.3 Astra; its later catalogs give it GPT-6.2 Astra's flags.
+    "gpt-6.3-astra": {
+      name: "GPT-6.3 Astra", contextWindow: 1050000, outputLimit: 128000,
+      compactionInputBudget: 272000,
+      behavesLike: "gpt-6.2-astra",
+    },
     "gpt-6.2-sol": {
       name: "GPT-6.2 Sol", contextWindow: 1050000, outputLimit: 128000,
+      compactionInputBudget: 272000,
+    },
+    "gpt-6.1-terra": {
+      name: "GPT-6.1 Terra", contextWindow: 1050000, outputLimit: 128000,
       compactionInputBudget: 272000,
     },
     "gpt-6.1-sol": {
@@ -5499,6 +5523,7 @@ const SUGGESTED_MODEL_CATALOG = {
     "gpt-6-astra": {
       name: "GPT-6 Astra", contextWindow: 1050000, outputLimit: 128000,
       compactionInputBudget: 272000,
+      hidden: true,
     },
     "gpt-5.6-sol": {
       name: "GPT 5.6 Sol", contextWindow: 1050000, outputLimit: 128000,

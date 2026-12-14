@@ -1,6 +1,9 @@
-import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import capnwebValidate from "capnweb-validate/vite";
 import { defineConfig } from "vitest/config";
+import deployed from "./cloudflare.config.ts";
+
+const { compatibilityDate, compatibilityFlags } = deployed.worker;
 
 export default defineConfig({
   plugins: [
@@ -12,8 +15,8 @@ export default defineConfig({
           TEST_CACHE: { className: "RevolutionMenuCache", useSQLite: true },
           TEST_FACET: { className: "RevolutionGatekeeper", useSQLite: true },
         },
-        compatibilityDate: "2026-02-02",
-        compatibilityFlags: ["allow_irrevocable_stub_storage"],
+        compatibilityDate,
+        compatibilityFlags,
       },
     }),
   ],

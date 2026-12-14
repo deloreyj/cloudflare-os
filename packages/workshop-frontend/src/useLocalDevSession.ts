@@ -40,7 +40,7 @@ export function useLocalDevSession({
 
   useEffect(() => {
     const safeCallback = localDevCallbackUrl(callback)
-    if (!safeCallback || !overseer || !workspaceId || !workspaceTitle || !workpiece?.commitId) return
+    if (!safeCallback || !overseer || !workspaceId || !workspaceTitle || workpiece?.type !== 'gadget' || !workpiece.commitId) return
 
     let cancelled = false
     let cleanup: (() => void) | undefined

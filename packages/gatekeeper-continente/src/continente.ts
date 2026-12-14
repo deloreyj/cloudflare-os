@@ -5,7 +5,7 @@ import {
   WorkerEntrypoint,
 } from "cloudflare:workers";
 import { skipRpcValidation, validateRpc } from "capnweb-validate";
-import { createLogger } from "@gadgets/backend-utils/logger";
+import { createLogger } from "@gadgets/observability/logger";
 import type {
   AccountDescription,
   ActionKind,
@@ -785,6 +785,11 @@ export class ContinenteAccount
   /** Re-authenticates the private storefront session attached to this account capability. */
   async reconnect(): Promise<{ url: string }> {
     return beginContinenteLogin(this.#userAccount(), this.ctx.props.accountId);
+  }
+
+  /** Continente's storefront login completes inside the gatekeeper; nothing is staged here. */
+  async commitReconnect(_stageId: string): Promise<void> {
+    throw new Error("Continente has no staged reconnect flow.");
   }
 
   /** Returns no authentication identity. */

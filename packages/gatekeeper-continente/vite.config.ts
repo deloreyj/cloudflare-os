@@ -8,8 +8,10 @@ export default {
       ...withTests.run.tasks,
       'build:app': {
         command: 'node build-app.mjs',
-        input: [{ auto: true }],
-        output: ['src/generated/account-app.txt', 'src/generated/cart-configurator.txt'],
+        cache: {
+          input: [{ auto: true }],
+          output: ['src/generated/account-app.txt', 'src/generated/cart-configurator.txt'],
+        },
       },
       build: {
         ...withTests.run.tasks.build,

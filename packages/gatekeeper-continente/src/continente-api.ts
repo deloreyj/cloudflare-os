@@ -1,5 +1,5 @@
 import { parse, type HTMLElement } from "node-html-parser";
-import { createLogger } from "@gadgets/backend-utils/logger";
+import { createLogger } from "@gadgets/observability/logger";
 import type {
   CategoryBrowseOptions,
   ContinenteFlyer,

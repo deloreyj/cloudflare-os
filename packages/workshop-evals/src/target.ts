@@ -1,10 +1,26 @@
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { RpcStub } from "capnweb";
 import {
-  openAgentSession, type AgentSessionOptions, type WorkshopAgentSession,
+  openAgentSession, type AgentSessionOptions, type Connection, type WorkshopAgentSession,
 } from "@gadgets/integration-tests/agent-session";
-import { startHarness, type WorkerConfig } from "@gadgets/integration-tests/harness";
+import {
+  ADMIN_USERNAME, startHarness, TEST_GATEKEEPER_BINDING, TEST_GATEKEEPER_DIR, TEST_VENDOR_ID,
+  type Harness, type WorkerConfig,
+} from "@gadgets/integration-tests/harness";
 import { NetworkInterceptor } from "@gadgets/integration-tests/network-interceptor";
-import { HTTPS_ONLY_PROVIDERS, type AiModelProvider } from "@gadgets/workshop-shared/api";
+import { connect, signUp } from "@gadgets/integration-tests/rpc-client";
+import type {
+  AiModelProvider, ChatMessageOptions, GatewayModelSettings,
+} from "@gadgets/workshop-shared/api";
+import type { ContextApi } from "../../gatekeeper-context/src/context-types.js";
 import type { EvalModel } from "./config.js";
+import { linkedThings, type EvalSkill, type EvalTurn } from "./task.js";
+
+// The Skills library, the real Context gatekeeper, which a turn's `skills` write to. It is optional
+// and lists no connectable resources, so a user who never turns it on doesn't see it.
+const SKILLS_VENDOR_ID = "context";
+const SKILLS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../gatekeeper-context");
 
 /**
  * Gateway access uses one of the backend's two AiGatewayConfig transports. With
@@ -44,6 +60,16 @@ const GATEWAY_ROUTES: Readonly<Partial<Record<AiModelProvider, string>>> = {
 };
 
 export type LocalEvalTarget = AsyncDisposable & { session: WorkshopAgentSession };
+
+// Workshops started and not yet confirmed stopped, whether still running or refusing to shut down.
+// Such a workerd may still run model-authored code whose requests route through this process's
+// fetch, so the egress filter must outlive it (see defineTaskEval).
+let unconfirmedRuntimes = 0;
+
+/** How many eval runtimes this process has started and not confirmed stopped. */
+export function runtimesStillRunning(): number {
+  return unconfirmedRuntimes;
+}
 
 function value(environment: NodeJS.ProcessEnv, key: string): string | undefined {
   const candidate = environment[key]?.trim();
@@ -103,24 +129,15 @@ export function resolveModelAccess(
 }
 
 /**
- * Reject a model the configured access cannot serve, mirroring the backend's AiGatewayConfig
- * constructor and getModelViaGateway checks so a misconfigured matrix fails before inference.
+ * Reject a model the configured access cannot serve, so a misconfigured matrix
+ * fails before inference.
  */
 export function assertModelAccess(access: LocalModelAccess, model: EvalModel): void {
-  if (access.kind === "direct") {
-    if (model.provider !== "cloudflare") {
-      throw new Error(
-        `Direct Workers AI credentials only run cloudflare models, not ${model.provider} ` +
-        `(${model.model}); configure an AI Gateway to run it.`,
-      );
-    }
-    return;
-  }
-  if (access.transport === "binding" && HTTPS_ONLY_PROVIDERS.has(model.provider) &&
-      access.apiToken === undefined) {
+  if (access.kind === "direct" && model.provider !== "cloudflare") {
     throw new Error(
-      `${model.provider} inference cannot ride the Workers AI binding transport, so running a ` +
-      `${model.provider} model requires CF_AI_GATEWAY_API_TOKEN.`,
+      `Direct Workers AI credentials only run cloudflare models, not ${model.provider} ` +
+      `(${model.model}). Configure an AI Gateway that serves it, or set WORKSHOP_EVAL_MODELS ` +
+      "to a Workers AI model; those results are not comparable to published baselines.",
     );
   }
 }
@@ -147,20 +164,15 @@ function allowsModelEgress(
     access: LocalModelAccess, model: EvalModel, url: URL, method: string): boolean {
   const account = encodeURIComponent(access.accountId);
   if (access.kind === "gateway") {
+    // Inference and cost-log reads ride the binding unless HTTPS was chosen.
+    if (access.transport !== "https") return false;
     const gateway = encodeURIComponent(access.gateway);
     if (method === "POST") {
-      // Inference rides HTTPS when the binding is opted out, or for providers whose adapter
-      // cannot ride the binding at all (the backend's AiGatewayConfig.bindingFor).
       const route = GATEWAY_ROUTES[model.provider];
-      const ridesHttps =
-          access.transport === "https" || HTTPS_ONLY_PROVIDERS.has(model.provider);
-      return route !== undefined && ridesHttps &&
+      return route !== undefined &&
         url.origin === "https://gateway.ai.cloudflare.com" &&
         url.pathname.startsWith(`/v1/${account}/${gateway}/${route}/`);
     }
-    // Cost-log reads are same-account, so the backend reads them through the binding whenever
-    // the binding transport is active, even for HTTPS-only inference providers.
-    if (access.transport !== "https") return false;
     const logPrefix =
         `/client/v4/accounts/${account}/ai-gateway/gateways/${gateway}/logs/`;
     const logId = url.pathname.slice(logPrefix.length);
@@ -171,78 +183,160 @@ function allowsModelEgress(
     url.pathname === `/client/v4/accounts/${account}/ai/v1/chat/completions`;
 }
 
-/** Start an isolated local workerd Workshop and one fresh agent session. */
-export async function openLocalEvalTarget(
-    access: LocalModelAccess, model: EvalModel, turnTimeoutMs: number): Promise<LocalEvalTarget> {
-  const interceptor = new NetworkInterceptor({
+/**
+ * The egress filter for a process running evals: every request the Workshop makes is denied except
+ * inference (and cost-log reads) for the configured access and one of `models`. Trials in one file
+ * run concurrently and globalThis.fetch is shared, so the filter is installed once per file rather
+ * than per target.
+ */
+export function evalNetworkInterceptor(
+    access: LocalModelAccess, models: readonly EvalModel[]): NetworkInterceptor {
+  return new NetworkInterceptor({
     handlers: [
       () => new Response("External network access is disabled during this eval.", { status: 403 }),
     ],
-    allow: (url, method) => allowsModelEgress(access, model, url, method),
+    allow: (url, method) => models.some(model => allowsModelEgress(access, model, url, method)),
     allowLoopback: false,
   });
+}
 
-  const harness = await startHarness({
-    gatekeepers: [],
+// One Workshop per model and model settings per test process, shared by that eval file's
+// concurrent trials; each trial still signs up its own user with its own workspace. On one 16 GB
+// runner, 40 trials on four
+// Workshops peaked at 7.7 GB, where 40 Workshops ran out of memory. The price is that a workerd
+// crash drops every trial's socket on the Workshop: turns reconnect, and a check that fails in
+// flight makes the trial a run error (EvalVerifier.collect), which is never stored as the agent's
+// failure. Deleting a workspace that ran a Gadget can crash local workerd if no client is left
+// when its DO aborts, so WorkshopAgentSession.close() stays connected until that abort.
+const workshops = new Map<string, Promise<Harness>>();
+
+// Settings are applied before the Workshop is handed to any trial, so none runs without them.
+// Only a task with Test Things has their gatekeeper, so that no other task's agent is offered it.
+async function startWorkshop(
+    access: LocalModelAccess, model: EvalModel,
+    modelSettings: GatewayModelSettings | undefined, things: boolean): Promise<Harness> {
+  const workshop = await startHarness({
+    gatekeepers: [
+      { binding: "CONTEXT", dir: SKILLS_DIR, patch: config => { delete config.build; } },
+      ...(things ? [{ binding: TEST_GATEKEEPER_BINDING, dir: TEST_GATEKEEPER_DIR }] : []),
+    ],
     enableGadgetExecution: true,
     ...(access.kind === "gateway"
       ? { patchWorkshop: (config: WorkerConfig) => configureGateway(config, access, model) }
       : {}),
   });
-  interceptor.install();
+  if (modelSettings === undefined) return workshop;
+  try {
+    using publicApi = connect(workshop.url);
+    using user = await signUp(publicApi, ADMIN_USERNAME);
+    using admin = await user.getAdminApi();
+    if (admin === null) throw new Error("The eval Workshop's admin API was unavailable");
+    await admin.setGatewayModelSettings(model.model, modelSettings);
+    return workshop;
+  } catch (error) {
+    await workshop.server.close();
+    throw error;
+  }
+}
 
+function workshopFor(
+    access: LocalModelAccess, model: EvalModel,
+    modelSettings: GatewayModelSettings | undefined, things: boolean): Promise<Harness> {
+  const key = `${model.provider}/${model.model}/${JSON.stringify(modelSettings ?? null)}/${things}`;
+  let workshop = workshops.get(key);
+  if (workshop === undefined) {
+    unconfirmedRuntimes++;
+    workshop = startWorkshop(access, model, modelSettings, things);
+    workshops.set(key, workshop);
+  }
+  return workshop;
+}
+
+/** Stop every Workshop this process started. Until this succeeds, the egress filter must stay. */
+export async function closeLocalEvalRuntimes(): Promise<void> {
+  const started = [...workshops.values()];
+  workshops.clear();
+  const failures: Error[] = [];
+  for (const workshop of started) {
+    try {
+      await (await workshop).server.close();
+      unconfirmedRuntimes--;
+    } catch (error) {
+      failures.push(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+  const first = failures.at(0);
+  if (failures.length === 1 && first !== undefined) throw first;
+  if (failures.length > 1) throw new AggregateError(failures, "Eval Workshop shutdown failed");
+}
+
+/**
+ * Open one fresh agent session, as its own user, on this process's Workshop for `model`. With
+ * `things`, the user has the account that connects Test Things.
+ */
+export async function openLocalEvalTarget(
+    access: LocalModelAccess, model: EvalModel, turnTimeoutMs: number,
+    modelSettings?: GatewayModelSettings, things = false): Promise<LocalEvalTarget> {
+  const workshop = await workshopFor(access, model, modelSettings, things);
   const options: AgentSessionOptions = {
     modelId: model.model,
     turnTimeoutMs,
+    ...(things ? { ambientVendorIds: [TEST_VENDOR_ID] } : {}),
     costAccountingTimeoutMs: access.kind === "gateway" ? GATEWAY_COST_ACCOUNTING_TIMEOUT_MS : 0,
-    userModel: {
+    // A gateway serves every eval model, since each is a suggested model of the provider it
+    // enables, and the Workshop refuses a hand-added model that a gateway model would shadow.
+    userModel: access.kind === "gateway" ? undefined : {
       profile: { type: "agent", id: model.model, name: model.model },
       config: {
         provider: model.provider,
         model: model.model,
         accountId: access.accountId,
-        // Gateway mode takes transport credentials from the Worker environment.
-        apiToken: access.kind === "direct" ? access.apiToken : "",
+        apiToken: access.apiToken,
       },
     },
   };
+  const session = await openAgentSession(workshop.url, options);
+  return { session, [Symbol.asyncDispose]: () => session.close() };
+}
 
-  try {
-    const session = await openAgentSession(harness.url, options);
-    return {
-      session,
-      [Symbol.asyncDispose]: async () => {
-        const failures: Error[] = [];
-        try {
-          await session.close();
-        } catch (error) {
-          failures.push(error instanceof Error ? error : new Error(String(error)));
-        }
-        try {
-          await harness.server.close();
-          interceptor.uninstall();
-        } catch (error) {
-          failures.push(error instanceof Error ? error : new Error(String(error)));
-        }
-        const first = failures.at(0);
-        if (failures.length === 1 && first !== undefined) throw first;
-        if (failures.length > 1) throw new AggregateError(failures, "Eval target cleanup failed");
-      },
-    };
-  } catch (error) {
-    const setupError = error instanceof Error ? error : new Error(String(error));
-    try {
-      await harness.server.close();
-      interceptor.uninstall();
-    } catch (failure) {
-      const closeError = failure instanceof Error ? failure : new Error(String(failure));
-      const aggregate = new AggregateError(
-        [setupError, closeError],
-        "Eval session setup and cleanup failed",
-      );
-      aggregate.cause = failure;
-      throw aggregate;
-    }
-    throw setupError;
+/**
+ * What a turn's message carries besides its prompt: each Test Thing linked in the prompt as the
+ * link the user pasted there, and the one they were viewing as the message's focus. `things`
+ * holds the ones already connected in the session's workspace, by URL.
+ */
+export async function messageOptions(
+    session: WorkshopAgentSession, { prompt, focus }: Pick<EvalTurn, "prompt" | "focus">,
+    things: Map<string, Connection>): Promise<ChatMessageOptions> {
+  const thing = async (url: string) => {
+    const connection = things.get(url) ?? await session.connect(TEST_VENDOR_ID, url);
+    things.set(url, connection);
+    return connection;
+  };
+  const options: ChatMessageOptions = {};
+  for (const { url, position } of linkedThings(prompt)) {
+    (options.capsules ??= []).push({ position, length: url.length, ...await thing(url) });
+  }
+  if (focus !== undefined) {
+    const { gatekeeperId: gadgetId } = await thing(focus.url);
+    options.focus = focus.spot === undefined ? { gadgetId } : { gadgetId, spot: focus.spot };
+  }
+  return options;
+}
+
+/** Turn on Skills for the session's user and add `skills` to a new private collection there. */
+export async function addSkills(
+    session: WorkshopAgentSession, skills: readonly EvalSkill[]): Promise<void> {
+  await session.enableAmbientGatekeeper(SKILLS_VENDOR_ID);
+  const app = await session.openGatekeeperApp(SKILLS_VENDOR_ID);
+  // The Workshop hands over a management app untyped; this one is the Context Library's.
+  using library = app.ui as unknown as RpcStub<ContextApi>;
+  const collection =
+      await library.createContextCollection("My skills", "Skills I wrote.", "private");
+  for (const skill of skills) {
+    await library.createContextSkill(collection.id, `${skill.name}/SKILL.md`, {
+      description: skill.description,
+      body: `---\nname: ${JSON.stringify(skill.name)}\n` +
+        `description: ${JSON.stringify(skill.description)}\n---\n\n${skill.instructions}\n`,
+    });
   }
 }

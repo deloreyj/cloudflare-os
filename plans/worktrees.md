@@ -1,5 +1,14 @@
 # Plan: Worktrees — git-backed file workpieces pulled through gatekeepers
 
+This is the original worktree implementation plan. The text-only content restriction below is
+superseded by [the chat scratch worktree](../docs/chat-scratch-worktree.md): each chat can have a
+shared `SCRATCH` worktree containing uploads of any MIME type. Binary mutations use whole-file
+`setBytes: {oid, byteLength}` references to ordinary Git blobs; text reads/grep remain text-only,
+and validated text transforms are unchanged. `readBytes`/`writeBytes` provide raw-byte access.
+Raw-byte ingress has no size limit: a blob over 1 MiB is stored chunked and large files are
+streamed (see [chunked git storage](chunked-git.md)); attachments retain their 4 MiB/file limit.
+Binary diffs are not implemented.
+
 ## Goal
 
 Let agents naturally operate on files pulled from remote git repositories, through
@@ -26,6 +35,14 @@ The starting point is the sketch in commit 34ebecd, encompassing changes in
 `GitPullHints`, `Gatekeeper.gitPull?()`, `ObservationAuthorizer.getGitCache()`)
 and `workshop-shared/src/worktree.d.ts` (the
 agent-facing `Worktree` binding API).
+
+The current pull contract is `Gatekeeper.gitPull(oids, options): Promise<GitPullTransfer>`
+in `packages/workshop-shared/src/gatekeeper.ts`. Providers return a one-shot raw PACK stream
+plus terminal status; the overseer owns bounded cache ingestion and requested-object checks.
+This kernel-facing method is not exposed to gadgets: the kernel routes pulls using recorded
+provenance, while the transport checks oid syntax, not advertisement history. Native Git in a
+container goes through the kernel instead (`WorktreeReplicator.gitPull()`, see
+`docs/worktree-replicas.md`), which asks providers for what it doesn't store.
 
 ## Locked decisions
 
@@ -115,19 +132,19 @@ agent-facing `Worktree` binding API).
   Protocol v2, pkt-line composed by hand, `want`s by SHA, **no `have`s ever** —
   an empty have list and an immediate `done` on every fetch (no negotiation; the
   same noop stance git itself takes for partial-clone lazy fetches).
-  The gatekeeper handles only protocol framing (pkt-line, sideband demux) and streams
-  the raw pack body into `GitCache.consumePack()` — the pull-side symmetric of
-  `buildPack()` — which unpacks it overseer-side (reusing isomorphic-git's packfile
-  parsing / delta resolution where its internals allow), so no gatekeeper ever
+  The gatekeeper handles only protocol framing (pkt-line, sideband demux) and returns
+  a `GitPullTransfer`; the overseer claims its raw pack stream and feeds it to
+  `GitCache.consumePack()` — the pull-side symmetric of `buildPack()` — to unpack it
+  overseer-side (including delta resolution), so no gatekeeper ever
   re-implements pack decoding. Packfiles are unpacked wholesale into the `GitCache`
   and never stored or indexed
   long-term: eviction + re-fetch replaces pack-based history storage. The
   no-`have`s rule is correctness, not laziness: a `have` asserts full
-  reachability, but every pull here is filtered or tree-limited, so possessing a
-  commit never implies possessing its blobs and trees — advertising one as a
+  reachability, but the cache may hold filtered or shallow pulls, so possessing a
+  commit alone does not imply full reachability — advertising one as a
   `have` would make upload-pack exclude exactly the omitted objects a later
-  exact-object fault explicitly `want`s. Since all pulls are shallow and
-  filtered, the cost is only a modest over-fetch (a repeat creation from the
+  exact-object fault explicitly `want`s. For shallow, filtered cache pulls,
+  the cost is only a modest over-fetch (a repeat creation from the
   same repo re-downloads its shallow filtered pack); completeness-graded
   `have`s are listed future work. Git sync is generally simplified by the
   assumption that intermediate changes were not synced through some path the
@@ -203,7 +220,9 @@ agent-facing `Worktree` binding API).
   like binaries. Untouched entries of every kind ride through commits
   unchanged (tree rebuilds copy mode + oid verbatim), and symlink blobs
   travel in push closures like any blob; gitlink target *commits* are still
-  never pulled, walked, or pushed (§1).
+  never pulled, walked, or pushed (§1). (Gitlinks themselves are later made
+  manageable as pointers by the binding's submodule operations; see the
+  symlinks/submodules decision below.)
 - **Paths are strict UTF-8; a non-UTF-8 tree entry name throws.** Git permits
   arbitrary non-NUL bytes in entry names, but every layer above the object
   store here speaks string paths, and a *lossy* decode (replacement
@@ -322,12 +341,13 @@ agent-facing `Worktree` binding API).
     source gatekeeper's pack straight through without staging every object.
   - `consumePack(pack)` — the pull-side symmetric of `buildPack()`: decodes a
     standard packfile stream (including ofs/ref delta resolution), stores every
-    contained object, and returns the inserted oids (which a `gitPull`
-    implementation should check its requested oids against). Behaves exactly
+    contained object, and returns the inserted oids (which the overseer's pull
+    driver checks its requested oids against). Behaves exactly
     like the equivalent sequence of `put()`s — same hash verification (so still
     poison-proof by construction), same `onRemote`/referent metadata recording,
     same size-cap handling. This is what keeps pack decoding out of individual
-    gatekeepers: `gitPull` strips protocol framing and pipes the pack body here.
+    gatekeepers: `gitPull` strips protocol framing and returns a `GitPullTransfer`;
+    the overseer claims its stream, consumes the pack here, and requires terminal `complete`.
     The pack decoder is hostile-input parsing (see watch-fors).
   - `isAncestor(ancestor, descendant)` (added with commit 7) — whether `ancestor`
     is reachable from `descendant` (inclusive) over *locally cached* commits:
@@ -364,7 +384,7 @@ agent-facing `Worktree` binding API).
   omission must produce a retryable error, never a permanently wrong
   fail-fast row. This costs nothing, because a fetch whose filter suppressed
   a blob is inherently cheap to repeat — the expensive bytes were never
-  sent. Blobs too large for the transfer limiter itself never complete a
+  sent. Blobs rejected by the DO decoder's pack or object limits never complete a
   `put()`, so they also record nothing and error (agent-visibly) on each
   attempt — accepted for such an extreme case.
   `type` is **required** — every write knows one: *measured* from bytes in
@@ -417,7 +437,8 @@ agent-facing `Worktree` binding API).
   gatekeeper on failure), reach the gatekeeper through `getGatekeeperFacet(id)` —
   the same instantiated-facet path every other invocation of an existing
   gatekeeper uses (observations, actions, hooks; overseer.ts:4261) — call
-  `gitPull(oids, cache, hints)`, verify the requested oids are now present —
+  `gitPull(oids, hints)`, consume the returned transfer through the bounded DO
+  decoder, require terminal `complete`, and verify the requested oids are now present —
   where "present" admits one deliberate exception: a requested *blob* still
   absent after a success return, when the hints carried a blob filter, is
   read as "unavailable at the supported size" and surfaces the ordinary
@@ -529,7 +550,7 @@ agent-facing `Worktree` binding API).
 
 - **Unified workpiece table**: `GadgetRecord` generalizes to a `WorkpieceRecord`
   with a `type` discriminator (`"gadget"` | `"worktree"`); worktree rows add
-  `{chatId, sourceGatekeeperId?, baseCommit, headCommit, pinBase}` and omit
+  `{chatId, baseCommit, headCommit, pinBase}` and omit
   gadget-only fields (`output`, `bindings`).
   - `id` from the shared workpiece counter (`allocateWorkpieceId`) — facet names and
     `CodeChange` keys can never collide with gadgets/gatekeepers.
@@ -546,11 +567,12 @@ agent-facing `Worktree` binding API).
     mid-epoch would double-apply them). After an explicit `commit()`, `headCommit`
     runs ahead of `pinBase` until the next reset. Internal bookkeeping only, never
     surfaced.
-  - **Lifecycle mirrors pending gadgets**: the record is born with
-    `pending: {chatId, sequence}`, stamped by the same machinery, reaped by
-    `reconcilePendingGadgets` on crash, and deleted if the creating change is
-    reverted. Accept's promotion sweep clears `pending` (the creation is durable)
-    but performs **no head-commit work** for worktrees — their head lifecycle is
+  - **Lifecycle mirrors pending gadgets only up to the barrier**: the record is born
+    with `pending: {chatId}` and reaped by `reconcilePendingGadgets` if a crash
+    loses the step. The "changes" message recording the creation clears `pending`
+    rather than stamping it (superseded in plans/worktrees-ui.md: a creation proposes
+    nothing, so no revert deletes a worktree — it only rolls back content and head).
+    Accept performs **no head-commit work** for worktrees — their head lifecycle is
     their own — and `chatId` keeps them chat-private forever.
   - Deleted when their chat is deleted (extend chat deletion cleanup).
   - **Consumer audit**: every reader of the `gadgets` collection must be checked to
@@ -593,7 +615,7 @@ agent-facing `Worktree` binding API).
   works (a gadget's history, another worktree's commit). Then: create the record (pending, like
   `createGadget` — stamped at the step barrier); add the chat binding; record
   `{worktreeId, changeId}` as the tool output so replay never re-creates. For gatekeeper-known commits, creation performs the **initial
-  pull**: `gitPull([commit], cache, {type: "commit", commitHistory: {kind: "depth",
+  pull**: `gitPull([commit], {type: "commit", commitHistory: {kind: "depth",
   depth: 1}, filterBlobSize: EAGER_BLOB_LIMIT})` — one fetch for commit + all trees
   + small blobs. The pull covers only what's missing: a commit already present locally
   pulls nothing at creation, and any trees it lacks fault in later with the same eager
@@ -638,10 +660,21 @@ agent-facing `Worktree` binding API).
   directory"`; reads report "no such file"): a git tree cannot hold a file and a
   directory of one name, so such a write could never commit, and failing at the
   write keeps the error next to its cause rather than surfacing at a far-away
-  `commit()` or accept-time auto-commit. The check covers base entries only — a
-  conflicting shape the overlay itself creates (`set a/b` then `set a`) is caught
-  by commit-time tree building ("conflicting file paths"), the backstop for
-  everything write-time checks can't see. Directories are never deleted
+  `commit()` or accept-time auto-commit. The same holds for a path beneath a
+  non-directory (`"<path>: <ancestor> is not a directory"`), whether the base tree
+  or the overlay holds it, and for a path the overlay holds files beneath (`set
+  a/b` then `set a`), and for a new name the tree writer refuses (one git
+  reserves -- `.git` and the names filesystems alias to it -- or one it can't
+  encode, with a NUL or ill-formed Unicode). The overlay half is synchronous,
+  so the binding's writes check it again just before appending, refusing what
+  a concurrent call put in the way (a delete likewise rechecks for a gitlink
+  set at its path, and the submodule operations check and append in one
+  step). Deletions give way at tree building where they overlap the change
+  set's other paths, since the base can't hold both: a draft that deleted
+  `a/b` and then wrote or deleted `a` commits, and so does one that wrote and
+  deleted `a` and then wrote `a/b`.
+  Commit-time tree building ("conflicting file paths") stays the backstop for
+  anything write-time checks miss. Directories are never deleted
   explicitly: git has no empty directories, so deleting a directory's last file
   prunes it (recursively) from the committed tree.
 - **Epoch reset in `mergeChanges`**: after commits land and pins reset, **every**
@@ -769,17 +802,17 @@ agent-facing `Worktree` binding API).
     hint to `onRemote` proof (§1) — not needed for
     the v1 flows, where worktree creation pulls the base.
   - Observer verification: unchanged — strategy B's repo ACL covers git data.
-- **`gitPull(oids, cache, hints)`** on the gatekeeper DO (`GitHubGatekeeperImpl`):
+- **`gitPull(oids, options): Promise<GitPullTransfer>`** on the gatekeeper DO (`GitHubGatekeeperImpl`):
   - Smart-HTTP protocol v2 `fetch` against `https://github.com/{o}/{r}.git`
     (token auth): hand-composed pkt-line; `want` per requested oid; `shallow`/
-    `deepen`/`deepen-since` from `hints.commitHistory`; **at most one `filter`
+    `deepen`/`deepen-since` from `options.commitHistory`; **at most one `filter`
     line per fetch** — upload-pack accepts a single filter-spec, so combining
     is spelled in the filter-spec grammar, not by repeating the line:
     `blob:limit=N` from `filterBlobSize` alone, `tree:<depth>` from
     `filterTreeDepth` alone, and `combine:tree:<depth>+blob:limit=N` when both
     hints are set (spike 1 verifies GitHub accepts the `combine:` grammar; if
     it doesn't, the client sends `tree:<depth>` alone — hints are advisory by
-    contract, and the transfer limiter bounds the resulting blob over-fetch).
+    contract, and the DO decoder bounds the resulting blob over-fetch for cache pulls).
     In practice no v1 call site sets both: creation pulls use `blob:limit`
     only, and the exact-object pull-through defaults are pure tree filters —
     `tree:0` with a commit want, and `tree:1` with a tree want already
@@ -787,20 +820,21 @@ agent-facing `Worktree` binding API).
     no `have`s (the transport locked decision — a `have` from a filtered pull
     would exclude exactly the omitted objects a blob/tree fault wants);
     immediate `done`, single round.
-  - Strip the response's protocol framing (pkt-line, sideband demux) and stream
-    the raw pack body into `GitCache.consumePack()`, which unpacks and stores
-    every object overseer-side (delta resolution included — §1), then verify the
-    requested oids appear among the returned list. No pack parsing in the
-    gatekeeper; nothing is retained locally.
+  - Strip the response's protocol framing (pkt-line, sideband demux) and return
+    `GitPullTransfer` via the kit's `startGitPull()`: one-shot `stream()` plus
+    independent `status()` so producer diagnostics survive Workers RPC stream errors.
+    The overseer consumes the raw pack with its bounded cache decoder (delta resolution
+    included — §1), requires terminal `complete`, and checks requested-object presence.
+    No pack parsing or cache ingestion in the gatekeeper; nothing is retained locally.
   - Blob faults: individual/batched blob `want`s over the same fetch command
     (partial-clone lazy fetch — this is exactly what git itself does against
     GitHub). Oversize protection per spike 1's outcome: either a
     `blob:limit=MAX_WORKTREE_FILE_SIZE` guard filter (an oversized blob then
     never downloads — the read errors, cheaply, on each attempt) or, if
-    explicit wants override filters, no filter plus the transfer limiter and
-    `put()`'s size rejection, whose measured size is the one thing metadata
-    records (§1: sizes from measured bytes only; omissions and limiter
-    aborts record nothing).
+    explicit wants override filters (the verified outcome), no filter plus the DO
+    decoder's pack/object limits and `put()`'s storage-size rejection. Only fully
+    decoded oversized objects record a measured size; omissions and decoder-limit
+    aborts record nothing (§1). Native consumers do not inherit the DO cache limits.
 - **Push** — queued action `push(branch, commitId, {force?})`:
   - Queue: the `ActionDescription` declares `pushedCommits: [commitId]`, and the
     overseer's `submitAction` verification + marking (§1) *is* the validation —
@@ -894,7 +928,8 @@ agent-facing `Worktree` binding API).
     check has to run before `submitAction()` puts the commits in view); the
     sketch's `pull()` TODO resolves by
     *deletion* — gatekeepers never trigger pulls. The interface extends
-    `RpcTarget`, and `gitPull`/`applyAction` receive it as `RpcStub<GitCache>`.
+    `RpcTarget`, and `applyAction` receives it as `RpcStub<GitCache>`.
+    `gitPull` instead returns `GitPullTransfer` for consumer-owned ingestion.
     Doc-comment the scoped view
     (`onRemote ∪ pendingPush`, null otherwise, uniformly across
     `get`/`has`/`stat`), the simulation contract (a pending commit reads as
@@ -933,10 +968,10 @@ agent-facing `Worktree` binding API).
     transport can't combine them (upload-pack takes one filter-spec; combining
     needs the `combine:` grammar, §3) may honor only the tree filter — sound
     because hints are advisory by contract.
-  - `Gatekeeper.gitPull`'s "put each requested object or throw" contract gains
+  - `Gatekeeper.gitPull`'s "include each requested object or fail the stream" contract has
     the filtered-omission carve-out (§1): a requested blob the hints' own
-    `filterBlobSize` suppressed is reported by returning successfully without
-    it, rather than by throwing — the overseer surfaces that absence as the
+    `filterBlobSize` suppressed may be absent from a completed stream
+    rather than failing it — the overseer surfaces that absence as the
     too-large read error (and deliberately records nothing from it; absence
     is a gatekeeper behavior, not a measurement).
   - Doc comments to the kernel review bar on every export; `@validateRpc()` on the
@@ -996,9 +1031,9 @@ agent-facing `Worktree` binding API).
    downloaded, each read of it errors cheaply, and nothing is recorded —
    §1's rule that absence proves nothing) or it
    arrives huge (→ blob-fault fetches send no filter, since one wouldn't be
-   honored; the transfer limiter bounds the download, and `put()`'s size
-   rejection measures the exact size, which metadata records and later reads
-   fail fast on). Both are
+   honored; the DO decoder bounds pack bytes and object allocations, and a
+   fully decoded object rejected by the storage-size cap records its exact
+   measured size for later fail-fast reads). Both are
    handled with no absence-based bookkeeping; the fetch client just needs to
    know which world it is in.
 2. **isomorphic-git pack parsing reusability**: can its pack/delta machinery be
@@ -1036,14 +1071,30 @@ agent-facing `Worktree` binding API).
   (warn-logged) and self-heals when the bytes arrive by any route. Accepted:
   it requires a forged/buggy advertisement aimed at an oid the same workspace
   has queued for push, and the failure is loud, not silent.
-- **Symlinks and submodules (gitlink entries) are inert everywhere** (the modes
-  locked decision): the lazy walker and `listFiles` surface them with their
-  kind and never walk through a gitlink; file ops on them throw the
-  descriptive errors (naming the symlink target / gitlink commit); grep skips
-  them with a note. The marking walk skips gitlinks (§1 — following one would
-  mark a foreign repo's commit) and pushes never include their target commits,
-  while symlink blobs travel in push closures like any other blob. Consistent
-  with the text-only scope.
+- **Symlinks are inert everywhere; submodules (gitlink entries) are managed
+  only as pointers** (the modes locked decision): the lazy walker and
+  `listFiles` surface both with their kind and never walk through a gitlink;
+  file ops on them throw the descriptive errors (naming the symlink target /
+  gitlink commit); grep skips them with a note. The Worktree binding's
+  submodule operations (`listSubmodules`/`setSubmodule`/`deleteSubmodule`)
+  create, repin and delete gitlinks, each as one `setGitlink` or `remove` row;
+  a move is a delete and a set. A gitlink may take the path of a deleted file
+  and a file that of a deleted gitlink, but not a directory's, as for files.
+  A name git reads as `.gitmodules` or `.gitattributes` (with its case, HFS+
+  and NTFS aliases, short names included) must be a blob under `fsck`, so no
+  gitlink or new directory takes one; files can.
+  `.gitmodules` is deliberately an ordinary file the agent edits itself: the
+  kernel neither parses nor writes git config, so the pointer and its
+  configuration are kept in step by the agent, not by the binding.
+  `diff`/`structuredDiff` report pointer changes by commit, and the code
+  view's Changes list opens a changed gitlink read-only, diffing its old and
+  new commits (the tree's row stays inert). Child files are
+  never read; a child is edited through its own worktree. Clients cannot
+  submit `setGitlink`, and neither can a replica's command: only the
+  worktree's side of a submission's merge carries a gitlink change (see
+  docs/worktree-replicas.md). The marking walk skips gitlinks (§1 — following one
+  would mark a foreign repo's commit) and pushes never include their target
+  commits, while symlink blobs travel in push closures like any other blob.
 - **Local-root histories are unpushable by design**: a worktree created from a
   purely local commit (gadget history, another worktree) fails ancestry
   verification against every gatekeeper — nothing in its history is proven on
@@ -1119,8 +1170,9 @@ agent-facing `Worktree` binding API).
   sizes) — hash verification of each decoded object is the backstop for object
   *content*, exactly as with `put()`.
 - **Rate/size limits**: one fetch per worktree creation and per batch fault keeps
-  request counts trivial; the transfer-size limiter pattern from artifact-sync
-  (64MB) should wrap the fetch body.
+  request counts trivial. The DO decoder enforces the cache's 64 MiB pack/object
+  limits; the provider transport does not cap fetches. A native Git consumer owns
+  its own limits rather than inheriting the DO cache's.
 
 ## Commit sequence
 
@@ -1222,7 +1274,7 @@ to keep dependents compiling. PR boundaries to be decided later.
    create-from-local-commit (no gatekeeper), edit-through-OT on a worktree, lazy
    blob fault, oversize/binary read errors, symlink/gitlink touch errors
    (message names the link target / submodule commit; writes rejected too),
-   revert-deletes-worktree, chat-deletion
+   revert-keeps-worktree, chat-deletion
    cleanup, other-chat invisibility, and the client-subscription leak test (no
    worktree `CodeChange` entries, pins, or commit content in delivered traffic —
    bare worktree ids in tool calls are expected; gapless revisions across
@@ -1259,11 +1311,11 @@ to keep dependents compiling. PR boundaries to be decided later.
    never fetched are never advertised; commit-free pages advertise nothing).
 6. **github: fetch transport + gitPull** — pkt-line composer/parser, protocol-v2
    fetch client (wants/shallow/filter/done — no `have`s, per the transport
-   locked decision), sideband demux streaming the pack body into
-   `GitCache.consumePack()` (no pack parsing in the gatekeeper — §1),
-   transfer-size limiting, oversized-blob handling per spike 1.
-   Tests: pkt-line round-trips, framing demux feeding `consumePack` (against a
-   mock cache; real pack decoding is commit 2's test surface), hint mapping —
+   locked decision), sideband demux returning the raw PACK via `GitPullTransfer`
+   (no pack parsing or cache ingestion in the gatekeeper — §1),
+   consumer-owned size limits, oversized-blob handling per spike 1.
+   Tests: pkt-line round-trips, framing demux and transfer terminal status
+   (real pack decoding is commit 2's test surface), hint mapping —
    including the hints-to-filter-spec matrix (blob
    only, tree only, both → `combine:` or the tree-only fallback per spike 1's
    outcome; never two `filter` lines) — and that no fetch command ever emits a
@@ -1305,22 +1357,17 @@ to keep dependents compiling. PR boundaries to be decided later.
 
 ## Punted / future work (deliberately kept open)
 
-- Eliminate `GitStore` by moving its callers to the new `WorkspaceGitCache`.
-  This will require reproducing isomorphic-git's functions for encoding objects
-  (commits, trees, blobs), but this would not be very hard and it would even let
-  us fix some bugs (isomorphic-git's parsing of trees is lossy when names contain
-  invalid UTF-8; we'd rather error).
-- Improve packfile decoding to avoid keeping entire unpacked contents in memory;
-  instead, read objects back from disk where needed.
+- ~~Eliminate `GitStore` by moving its callers to the new `WorkspaceGitCache`.~~
+  Done: `GitStore` and isomorphic-git are gone from workshop-backend, and every
+  object is encoded and parsed by git-codec.ts.
 - Worktree UI (changes view, diffs) — the OT stream + pins already carry everything
   a future subscription needs.
 - Eviction/GC — `gitObjectMetadata` is the re-pull index; the GC-roots enumeration
-  in git-store.ts gains "worktree `headCommit`/`pinBase`/`baseCommit`" when it
-  happens.
-- Binary and >1MB file editing; `putStream()` for large blobs; cross-remote push
-  of trees referencing oversized blobs (the apply-time pull-through hits
-  `put()`'s size rejection and fails with a clear error until then — same-origin
-  pushes are unaffected, the marking walk excludes them as remote-known).
+  in git-cache.ts lists worktree `headCommit`/`pinBase`/`baseCommit`.
+- ~~>1MB file editing; cross-remote push of trees referencing oversized blobs.~~
+  Done: no object is refused for size (see [chunked git storage](chunked-git.md)).
+  Binary files are still changed only whole (`setBytes`), and `GitCache.put()` still
+  takes a whole buffer (a `putStream()` is a TODO in gatekeeper.ts).
 - Repo initialization / exporting local-root histories to a fresh remote — an
   explicit, human-initiated (likely UI-mediated) act, deliberately unavailable to
   agents and gatekeepers (root commits get no vacuous ancestry pass; see the
@@ -1339,9 +1386,9 @@ to keep dependents compiling. PR boundaries to be decided later.
   usage ships shallow-only defaults) — also the missing piece for cross-remote
   pushes of *pre-existing* diverged branches (§1's ancestry-verification bound:
   the head-to-ancestor commit chain must be cached).
-- Fetch negotiation (`have`s): v1 sends none, because every pull is filtered or
-  tree-limited and a `have` asserts full reachability — no fetched object here is
-  provably complete, and a wrong `have` makes upload-pack withhold omitted
+- Fetch negotiation (`have`s): v1 sends none, because the cache can hold filtered or
+  shallow pulls and a `have` asserts full reachability — possession alone is not
+  proof of completeness, and a wrong `have` makes upload-pack withhold omitted
   objects a fault explicitly wants. If repeat-creation bandwidth ever matters,
   `have`s need a completeness grade: remember tips only from creation-style
   pulls (depth-1 + `blob:limit` at the standard limit), advertise them only on

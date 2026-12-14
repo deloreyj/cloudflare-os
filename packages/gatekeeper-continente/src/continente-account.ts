@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { createLogger } from "@gadgets/backend-utils/logger";
+import { createLogger } from "@gadgets/observability/logger";
 import { parse } from "node-html-parser";
 import type {
   ContinenteCartIssue,

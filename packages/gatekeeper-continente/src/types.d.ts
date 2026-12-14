@@ -68,7 +68,7 @@ export interface ProductPrice {
   amount: number;
   /** Currency code. Currently always EUR. */
   currency: "EUR";
-  /** Price formatted for display, for example "0,86 €". */
+  /** Price formatted for display, for example "0,86 €". */
   formatted: string;
   /** Previous price when the product is currently discounted. */
   regularAmount?: number;

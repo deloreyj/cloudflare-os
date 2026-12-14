@@ -16,7 +16,9 @@ export function availableGatekeeperVendors(
       (vendor) =>
         !vendor.description.autoProvisionsAccount && !addableIds.has(vendor.id),
     ),
-    ...addable,
+    // An addable vendor with resources of its own is also among `vendors`; prefer that entry so
+    // the card can search and offer its resources.
+    ...addable.map((entry) => vendors.find((vendor) => vendor.id === entry.id) ?? entry),
   ]
 }
 

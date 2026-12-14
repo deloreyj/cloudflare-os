@@ -25,7 +25,13 @@ export function toTranscriptEvents(history: readonly AiChatMessage[]): Transcrip
         : message.author.type === "agent" ? "assistant" : undefined;
       if (role === undefined) continue;
       if (message.message !== "") {
-        events.push({ type: "message", role, content: message.message, metadata });
+        // What the Workshop recorded the sender as viewing, which the model is told of after the
+        // message: without it a turn that ignored a focus reads like one that was sent none.
+        const focus = toJsonValue(message.focus);
+        events.push({
+          type: "message", role, content: message.message,
+          metadata: focus === undefined ? metadata : { ...metadata, focus },
+        });
       }
       if (role !== "assistant") continue;
       const calls = message.toolCalls ?? [];
@@ -64,21 +70,22 @@ export function toTranscriptEvents(history: readonly AiChatMessage[]): Transcrip
       continue;
     }
     if (message.type === "agentCallback") {
-      // agent.ts replays a received callback as a user message naming self.<methodName>()
-      // and the callback args, so it is model input too.
-      events.push({
-        type: "message",
-        role: "user",
-        content: `A callback was received: \`self.${message.methodName}()\`\n` +
-          `Arguments: ${message.argsSummary}`,
-        metadata,
-      });
+      // agent.ts replays a received call as a user message naming the method and, when the
+      // arguments are still bound in the agent's env, their binding name and summary. A message
+      // with no bindingName predates durable calls and its arguments are gone.
+      const call = `A callback was received: \`self.${message.methodName}()\`.`;
+      const content = message.bindingName === undefined
+        ? `${call} Its arguments are no longer available.`
+        : `${call} Arguments (\`env.${message.bindingName}\`):\n${message.argsSummary}`;
+      events.push({ type: "message", role: "user", content, metadata });
       continue;
     }
     if (message.type === "agentNudge") {
-      // agent.ts replays a system-generated nudge as a user message so the model is
-      // prompted to continue.
-      events.push({ type: "message", role: "user", content: message.text, metadata });
+      // agent.ts replays a nudge's text as a user message; one without text (Stop, or a plain Retry) only
+      // marks a recovery boundary and reaches the model as nothing.
+      if (message.text !== undefined) {
+        events.push({ type: "message", role: "user", content: message.text, metadata });
+      }
       continue;
     }
   }

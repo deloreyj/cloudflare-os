@@ -1,10 +1,12 @@
 import { RpcTarget, type RpcStub } from 'capnweb'
-import type {
-  Overseer,
-  WorkpieceSummary,
-  WorkpiecesSubscriber,
-  ConsoleLogEvent,
-  ConsoleLogSubscriber,
+import {
+  MAX_READ_FILES_PER_CALL,
+  type Overseer,
+  type TreeNode,
+  type WorkpieceSummary,
+  type WorkpiecesSubscriber,
+  type ConsoleLogEvent,
+  type ConsoleLogSubscriber,
 } from '@gadgets/workshop-shared/api'
 
 export type LocalDevFileMap = Record<string, string>
@@ -65,10 +67,49 @@ export function localDevCallbackUrl(value: string | undefined): string | null {
   }
 }
 
+type LocalDevCodeReader = Pick<RpcStub<Overseer>, 'listTree' | 'readFilesAtCommit' | 'readBlob'>
+
+function treeFilePaths(nodes: TreeNode[], prefix = ''): string[] {
+  return nodes.flatMap(node => node.kind === 'dir'
+    ? treeFilePaths(node.children, `${prefix}${node.name}/`)
+    : node.kind === 'file' || node.kind === 'executable' ? [`${prefix}${node.name}`] : [])
+}
+
+async function readBlobText(reader: LocalDevCodeReader, oid: string): Promise<string> {
+  const stream = (await reader.readBlob(oid)).getReader()
+  const decoder = new TextDecoder()
+  let text = ''
+  for (;;) {
+    const { done, value } = await stream.read()
+    if (done) return text + decoder.decode()
+    text += decoder.decode(value, { stream: true })
+  }
+}
+
+/** Read every regular file at a commit, as the local `gadget dev` mirror expects. */
+export async function readLocalDevFilesAtCommit(
+  reader: LocalDevCodeReader, commitId: string,
+): Promise<LocalDevFileMap> {
+  const files: LocalDevFileMap = {}
+  let remaining = treeFilePaths(await reader.listTree(commitId))
+  while (remaining.length) {
+    const batch = remaining.slice(0, MAX_READ_FILES_PER_CALL)
+    const answered = new Set<string>()
+    for (const [path, file] of await reader.readFilesAtCommit(commitId, batch)) {
+      answered.add(path)
+      if (file.kind === 'text') files[path] = file.text
+      else if (file.kind === 'blob') files[path] = await readBlobText(reader, file.blob.oid)
+    }
+    // The server omits paths past its response budget; ask for those again.
+    remaining = [...batch.filter(path => !answered.has(path)), ...remaining.slice(batch.length)]
+  }
+  return files
+}
+
 /** Track Git heads and publish local files through a dedicated human-only chat. */
 export async function connectLocalDevCode(
   overseer: Pick<RpcStub<Overseer>,
-    'subscribeToWorkpieces' | 'getCodeAtCommit' | 'newChat' | 'listChats' | 'submitCodeChange' | 'mergeChanges'>,
+    'subscribeToWorkpieces' | 'listTree' | 'readFilesAtCommit' | 'readBlob' | 'newChat' | 'listChats' | 'submitCodeChange' | 'mergeChanges'>,
   gadgetId: number,
   onFiles: (files: LocalDevFileMap, initial: boolean) => void,
   onError: (error: unknown) => void,
@@ -93,13 +134,13 @@ export async function connectLocalDevCode(
   }
   class Subscriber extends RpcTarget implements WorkpiecesSubscriber {
     entry(summary: WorkpieceSummary) {
-      if (summary.id !== gadgetId || !summary.commitId) return
+      if (summary.id !== gadgetId || summary.type !== 'gadget' || !summary.commitId) return
       const commitId = summary.commitId
       pending = pending.then(async () => {
         if (disposed || head === commitId) return
-        const result = await overseer.getCodeAtCommit(commitId)
+        const result = await readLocalDevFilesAtCommit(overseer, commitId)
         if (disposed) return
-        files = Object.fromEntries(result.files)
+        files = result
         head = commitId
         onFiles(files, !ready)
         ready = true
@@ -137,7 +178,7 @@ export async function connectLocalDevCode(
         }
         if (!changes.length) return
         const baseCommit = head
-        chatId ??= await overseer.newChat('Local Gadget development', null)
+        chatId ??= await overseer.newChat('Local Gadget development', null, 'review')
         const chat = (await overseer.listChats()).find(entry => entry.id === chatId)
         if (!chat) throw new Error('Local development chat is unavailable.')
         await overseer.submitCodeChange(chatId, {

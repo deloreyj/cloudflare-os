@@ -5,7 +5,7 @@ import {
   WorkerEntrypoint,
 } from "cloudflare:workers";
 import { validateRpc, skipRpcValidation } from "capnweb-validate";
-import { createLogger } from "@gadgets/backend-utils/logger";
+import { createLogger } from "@gadgets/observability/logger";
 import type {
   AccountDescription,
   ActionKind,
@@ -399,6 +399,9 @@ export class RevolutionAccount
   async revoke(): Promise<void> {}
   async reconnect(): Promise<{ url: string }> {
     return { url: RESOURCE.urlPattern };
+  }
+  async commitReconnect(_stageId: string): Promise<void> {
+    throw new Error("Revolution Food has no reconnect flow.");
   }
   async getAuthenticatedEmail(): Promise<string | null> {
     return null;

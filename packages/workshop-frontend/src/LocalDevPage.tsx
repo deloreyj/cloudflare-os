@@ -3,7 +3,7 @@ import { RpcStub, RpcTarget } from 'capnweb'
 import type {
   ConsoleLogEvent,
   GadgetClient,
-  GadgetMetadataWithTimestamps,
+  WorkspaceMetadataWithTimestamps,
   Overseer,
   WorkpieceId,
   WorkpieceSummary,
@@ -62,7 +62,7 @@ async function listWorkpieces(overseer: RpcStub<Overseer>): Promise<WorkpieceSum
 export default function LocalDevPage({ search }: { search: Search }) {
   const { authenticatedApi } = useAuthenticatedApi()
   const safeCallback = useMemo(() => localDevCallbackUrl(search.callback), [search.callback])
-  const [workspaces, setWorkspaces] = useState<GadgetMetadataWithTimestamps[]>([])
+  const [workspaces, setWorkspaces] = useState<WorkspaceMetadataWithTimestamps[]>([])
   const [selectedWorkspace, setSelectedWorkspace] = useState(search.workspace ?? '')
   const [workpieces, setWorkpieces] = useState<WorkpieceSummary[]>([])
   const [selectedGadget, setSelectedGadget] = useState<number | null>(
@@ -78,7 +78,7 @@ export default function LocalDevPage({ search }: { search: Search }) {
   const cleanupRef = useRef<(() => void) | null>(null)
 
   useEffect(() => {
-    authenticatedApi.listGadgets().then(setWorkspaces).catch(caught => {
+    authenticatedApi.listWorkspaces().then(setWorkspaces).catch(caught => {
       setError(caught instanceof Error ? caught.message : String(caught))
     })
   }, [authenticatedApi])
@@ -89,7 +89,7 @@ export default function LocalDevPage({ search }: { search: Search }) {
       return
     }
     let cancelled = false
-    const overseer = authenticatedApi.openGadget(selectedWorkspace)
+    const overseer = authenticatedApi.openWorkspace(selectedWorkspace)
     overseerRef.current?.[Symbol.dispose]()
     overseerRef.current = overseer
     listWorkpieces(overseer).then(entries => {
@@ -114,7 +114,7 @@ export default function LocalDevPage({ search }: { search: Search }) {
     const overseer = overseerRef.current
     const summary = workpieces.find(entry => entry.id === selectedGadget)
     const workspace = workspaces.find(entry => entry.id === selectedWorkspace)
-    if (!safeCallback || !overseer || !summary?.commitId || !workspace) return
+    if (!safeCallback || !overseer || summary?.type !== 'gadget' || !summary.commitId || !workspace) return
     setConnecting(true)
     setError(null)
     setStatus('Connecting to the local CLI…')
@@ -184,7 +184,7 @@ export default function LocalDevPage({ search }: { search: Search }) {
     setError(null)
     try {
       const title = search.project?.trim() || 'Local Gadget'
-      const overseer = authenticatedApi.newGadget()
+      const overseer = authenticatedApi.newWorkspace()
       const metadata = await overseer.getMetadata()
       await overseer.setTitle(title)
       const createdGadget = await overseer.createGadget(title)

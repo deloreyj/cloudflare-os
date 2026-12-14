@@ -6,41 +6,62 @@
 // every operation resolves against the running turn's state through WorktreeTurnAccess
 // (agent.ts), so binding operations and file-tool operations see one consistent worktree, and
 // writes and commits buffer into the same step and become durable at the same barrier. The git
-// side -- base-tree walks, blob reads, commit writes -- goes through the host's WorkspaceGitCache
-// and GitStore, the same plumbing the file tools' lazy reads use.
+// side -- base-tree walks, blob reads, commit writes -- goes through the host's WorkspaceGitCache,
+// the same plumbing the file tools' lazy reads use. Only getReplicator() hands out access that
+// outlives the execution: the worktree's WorktreeReplicator (worktree-replica.ts), for a gatekeeper
+// keeping a replica of it.
+//
+// The env.GIT binding (git-binding.ts) serves this same class for its in-memory worktrees,
+// substituting a single object holding the worktree's state for both the turn and the host.
 //
 // Content rules match the file tools': regular files of either mode are operable (an edited
 // executable keeps its bit), symlink/gitlink/directory paths throw their descriptive errors,
-// and unreadable *content* (oversized/binary) is distinguished from path-shape errors by
+// and unreadable *content* (binary) is distinguished from path-shape errors by
 // UnreadableContentError -- writeFile falls back to a whole-file `set` on it, while grep
 // reports it as a structured error entry (a "(skipped: ...)" note in the freeform format) and
-// diff renders it as a skip note.
+// diff likewise (a "(cannot diff ...)" note).
+//
+// Gitlinks are set and deleted by the submodule operations instead, as pointers only: a child's
+// commit is never looked up. A gitlink in the overlay obeys the same file-operation rules as
+// one in the base, and `.gitmodules` is an ordinary file.
 
 import { RpcTarget } from "cloudflare:workers";
-import { validateRpc } from "capnweb-validate";
+import { skipRpcValidation, validateRpc } from "capnweb-validate";
+import { structuredPatch } from "diff";
 import type {
-  GrepFileError, StructuredGrepResult, Worktree, WorktreeFileEntry,
+  DiffFile, DiffFileKind, DiffHunk, DiffLine, DiffSubmodule, StructuredDiffResult,
+  StructuredGrepResult, Worktree, WorktreeFileEntry, WorktreeSubmoduleEntry,
 } from "./worktree-binding";
 import type { AiChatAuthorInfo, WorkpieceId } from "@gadgets/workshop-shared/api";
-import { diffFiles, type FileChange } from "@gadgets/workshop-shared/code-change";
-import type { GitOid } from "@gadgets/workshop-shared/gatekeeper";
+import type { ReplicableWorktree, WorktreeReplicator } from "@gadgets/workshop-shared/worktree-replica";
 import {
-  GitObjectTooLargeError,
-  MAX_GIT_OBJECT_SIZE,
-  UnreadableContentError,
+  diffFiles, isGitlinkRef, validateCodeChangeSchema, type BytesRef, type FileChange,
+  type FileContent,
+} from "@gadgets/workshop-shared/code-change";
+
+import {
+  UnreadableContentError, assertNotGitlink, assertOverlayRoomAt, commitIdentityForAuthor,
   type WorkspaceGitCache,
 } from "./git-cache";
-import { commitIdentityForAuthor, type GitStore } from "./git-store";
+import { blobOnlyGitFileNamed } from "./git-codec";
 import { formatUnifiedDiff, type WorktreeTurnAccess } from "./agent";
+import { formatGrep, scanWorkpieceForGrep } from "./grep";
+import { blobByteStream } from "./git-chunked-blob";
+
+// The most a binding's grep() or structuredGrep() returns, in the characters of its `grep -n`
+// lines: a broad search of a large upload would otherwise hold every match in the Overseer.
+const MAX_BINDING_GREP_CHARS = 1024 * 1024;
 
 /**
- * What the session needs from the overseer: the git plumbing and the worktree's registry record
- * (whose headCommit the step barrier owns). Structurally satisfied by OverseerImpl.
+ * What the session needs from the overseer: the git plumbing, the worktree's registry record
+ * (whose headCommit the step barrier owns), and its replicator. Structurally satisfied by
+ * OverseerImpl.
  */
 export interface WorktreeSessionHost {
   gitCache: WorkspaceGitCache;
-  gitStore: GitStore;
   getWorktreeRecord(id: WorkpieceId): WorktreeRecordView;
+  /** ReplicableWorktree.getReplicator(); absent where the worktree can't be replicated. */
+  getWorktreeReplicator?(id: WorkpieceId): Promise<WorktreeReplicator>;
 }
 
 /** The slice of the worktree registry record the session reads. */
@@ -49,23 +70,25 @@ export interface WorktreeRecordView {
   headCommit: string;
 }
 
-// One file to search: an overlay path (text in hand) or a base tree entry (blob by oid).
-type GrepCandidate = { path: string, oid?: GitOid };
-
 /**
  * The Worktree binding served to executeCode. One instance per (execution, worktree); see the
  * module doc for how state splits between the turn (`turn`) and the workspace (`host`).
  */
 @validateRpc()
-export class WorktreeSessionImpl extends RpcTarget implements Worktree {
+export class WorktreeSessionImpl extends RpcTarget implements Worktree, ReplicableWorktree {
+  /**
+   * `author` resolves who commits are attributed to. It is called only by commit(), so a session
+   * that never commits never pays for resolving it (env.GIT's may need an RPC to the owner's DO).
+   */
   constructor(private host: WorktreeSessionHost, private worktreeId: WorkpieceId,
-              private turn: WorktreeTurnAccess, private initiator: AiChatAuthorInfo) {
+              private turn: WorktreeTurnAccess, private author: () => Promise<AiChatAuthorInfo>) {
     super();
   }
 
-  // The chat pin's base commit: what the current epoch's overlay is expressed against.
+  // The base commit the overlay is expressed against: the chat pin's base while the worktree is
+  // pinned, else its accepted commit (see WorktreeTurnAccess.getBaseCommit).
   #pinBase(): string {
-    let base = this.turn.getPinBase(this.worktreeId);
+    let base = this.turn.getBaseCommit(this.worktreeId);
     if (base === undefined) {
       throw new Error("This worktree is not part of the current session.");
     }
@@ -97,8 +120,8 @@ export class WorktreeSessionImpl extends RpcTarget implements Worktree {
     // Base entries first (removed files drop out, and directories those removals hollowed out
     // prune with them -- git has no empty directories, so a directory whose files are all
     // tombstoned no longer exists, matching the tree commit() would write), then overlay paths:
-    // a touched base file keeps its base kind -- an edited executable stays "executable" --
-    // while overlay-only paths are new regular files, plus the directories their paths imply.
+    // a touched regular file keeps its executable bit, while replacement/overlay-only paths
+    // take their overlay kind, plus the directories their paths imply.
     let prefix = scope === "" ? "" : `${scope}/`;
     // Any deletion under the scope can hollow out a directory, and judging that takes the full
     // subtree, so it forces the recursive walk even for a non-recursive listing.
@@ -109,16 +132,13 @@ export class WorktreeSessionImpl extends RpcTarget implements Worktree {
           base, scope === "" ? undefined : scope, { recursive: recursive || removedInScope });
       for (let entry of listing) {
         if (!recursive && entry.path.slice(prefix.length).includes("/")) continue;
-        if ((entry.kind === "file" || entry.kind === "executable") &&
-            removed.has(entry.path)) {
-          continue;
-        }
+        if (entry.kind !== "dir" && removed.has(entry.path)) continue;
         entries.set(entry.path, entry.kind);
       }
       if (removedInScope) {
-        // A directory survives only if some non-directory entry under it does (symlinks and
-        // submodules always do -- they can't be deleted). Overlay additions under a pruned
-        // directory re-add it below.
+        // A directory survives only if some non-directory entry under it does (symlinks always
+        // do -- they can't be deleted). Overlay additions under a pruned directory re-add it
+        // below.
         let survivors = listing.filter(
             entry => entry.kind !== "dir" && !removed.has(entry.path));
         for (let [entryPath, kind] of entries) {
@@ -129,7 +149,7 @@ export class WorktreeSessionImpl extends RpcTarget implements Worktree {
         }
       }
     }
-    for (let overlayPath of overlay.keys()) {
+    for (let [overlayPath, value] of overlay) {
       if (prefix !== "" && !overlayPath.startsWith(prefix)) continue;
       let segments = overlayPath.slice(prefix.length).split("/");
       let depth = recursive ? segments.length : Math.min(segments.length, 2);
@@ -137,8 +157,12 @@ export class WorktreeSessionImpl extends RpcTarget implements Worktree {
         let dir = prefix + segments.slice(0, i).join("/");
         if (!entries.has(dir)) entries.set(dir, "dir");
       }
-      if ((recursive || segments.length === 1) && !entries.has(overlayPath)) {
-        entries.set(overlayPath, "file");
+      if (recursive || segments.length === 1) {
+        if (isGitlinkRef(value)) {
+          entries.set(overlayPath, "submodule");
+        } else if (entries.get(overlayPath) !== "executable") {
+          entries.set(overlayPath, "file");
+        }
       }
     }
     // Nothing at all under the scope: absent from the base (or hollowed out entirely) and no
@@ -158,24 +182,89 @@ export class WorktreeSessionImpl extends RpcTarget implements Worktree {
     return text;
   }
 
+  async #byteValue(path: string): Promise<string | BytesRef> {
+    const value = this.turn.getOverlayFiles(this.worktreeId).get(path);
+    assertNotGitlink(path, value);
+    if (value !== undefined) return value;
+    if (this.turn.getRemovedPaths(this.worktreeId).has(path)) throw new Error(`${path}: no such file`);
+    const base = await this.host.gitCache.fileBytesAtCommit(this.#pinBase(), path);
+    // The session may have closed while the base faulted in; do not serve it after revocation.
+    this.#pinBase();
+    if (!base) throw new Error(`${path}: no such file`);
+    const current = this.turn.getOverlayFiles(this.worktreeId).get(path);
+    if (this.turn.getRemovedPaths(this.worktreeId).has(path)) throw new Error(`${path}: no such file`);
+    assertNotGitlink(path, current);
+    return current ?? base;
+  }
+  async readBytes(path: string, range?: {offset: number; length: number}): Promise<ReadableStream<Uint8Array>> {
+    this.#pinBase();
+    const value = await this.#byteValue(path);
+    if (typeof value === "string") {
+      const bytes = new TextEncoder().encode(value);
+      const {offset, length} = checkByteRange(range, bytes.length);
+      return new ReadableStream({pull: c => {
+        this.#pinBase();
+        c.enqueue(bytes.slice(offset, offset + length)); c.close();
+      }}, {highWaterMark: 0});
+    }
+    // A blob streams a piece at a time, never read whole, and each piece checks first that the
+    // session is still live, so revocation stops the stream.
+    const reader = this.host.gitCache.openBlobRef(value.oid, value.byteLength);
+    return blobByteStream(reader, checkByteRange(range, reader.size), () => this.#pinBase());
+  }
+  async writeBytes(path: string, content: Uint8Array | ReadableStream<Uint8Array>): Promise<void> {
+    let base = this.#pinBase();
+    try {
+      // Same base-entry rule as writeFile: only a still-live base entry is checked.
+      let overlay = this.turn.getOverlayFiles(this.worktreeId);
+      if (!overlay.has(path) && !this.turn.getRemovedPaths(this.worktreeId).has(path)) {
+        await this.host.gitCache.assertWorktreePathWritable(base, path, overlay);
+      } else {
+        assertOverlayRoomAt(path, overlay);
+      }
+      this.#pinBase();
+    } catch (err) {
+      if (!(content instanceof Uint8Array)) await content.cancel(err).catch(() => {});
+      throw err;
+    }
+    // A stream's length isn't known up front, so its blob is hashed in a second pass.
+    const value: BytesRef = content instanceof Uint8Array ? this.host.gitCache.writeBlob(content)
+        : await this.host.gitCache.writeBlobStream(content);
+    const change = {setBytes: value};
+    validateCodeChangeSchema({[this.worktreeId]: [[path, change]]});
+    // A command's submission may have re-rooted the worktree meanwhile (WorktreeTurnAccess.reRoot),
+    // perhaps making the path a directory: check it again against the new base.
+    for (let now = this.#pinBase(); now !== base; now = this.#pinBase()) {
+      base = now;
+      await this.host.gitCache.assertWorktreePathWritable(
+          base, path, this.turn.getOverlayFiles(this.worktreeId));
+    }
+    // A concurrent call may have put something in the way meanwhile.
+    assertOverlayRoomAt(path, this.turn.getOverlayFiles(this.worktreeId));
+    this.turn.appendChange(this.worktreeId, path, change);
+  }
   async writeFile(path: string, text: string): Promise<void> {
     let base = this.#pinBase();
     let overlay = this.turn.getOverlayFiles(this.worktreeId);
     let before: string | undefined;
     if (overlay.has(path)) {
-      before = overlay.get(path);
+      const value = overlay.get(path);
+      before = typeof value === "string" ? value : undefined;
     } else if (!this.turn.getRemovedPaths(this.worktreeId).has(path)) {
       // The base entry is still live: reject symlink/gitlink/directory targets with the
       // descriptive read errors (the same rule as the writeFile tool), then read the base text
       // -- faulting it into the session content, so the diffed edit below applies against it.
       // Unreadable *content* is fine: a whole-file set is coherent against any base.
-      await this.host.gitCache.assertWorktreePathWritable(base, path);
+      await this.host.gitCache.assertWorktreePathWritable(base, path, overlay);
       try {
         before = await this.turn.readFile(this.worktreeId, path);
       } catch (err) {
         if (!(err instanceof UnreadableContentError)) throw err;
       }
     }
+    // A command's submission may have re-rooted the worktree meanwhile (WorktreeTurnAccess.reRoot),
+    // so that neither the checks nor `before` hold: start again against the new base.
+    if (this.#pinBase() !== base) return this.writeFile(path, text);
     if (before === text) return;  // no-op: nothing to record
 
     // A readable existing file gets a minimal diffed edit (fast-diff via diffFiles), keeping
@@ -186,201 +275,130 @@ export class WorktreeSessionImpl extends RpcTarget implements Worktree {
       let one = (value: string) => new Map([[this.worktreeId, new Map([[path, value]])]]);
       change = diffFiles(one(before), one(text))[this.worktreeId][0][1];
     }
+    // A concurrent call may have put something in the way while the base text was read.
+    assertOverlayRoomAt(path, this.turn.getOverlayFiles(this.worktreeId));
     this.turn.appendChange(this.worktreeId, path, change);
   }
 
   async deleteFile(path: string): Promise<void> {
     let base = this.#pinBase();
-    if (!this.turn.getOverlayFiles(this.worktreeId).has(path)) {
+    let overlay = this.turn.getOverlayFiles(this.worktreeId);
+    assertNotGitlink(path, overlay.get(path));
+    if (!overlay.has(path)) {
       if (this.turn.getRemovedPaths(this.worktreeId).has(path)) {
         throw new Error(`${path}: no such file`);
       }
       // Same base-entry rules as writes: symlink/gitlink/directory paths throw their
       // descriptive errors (deleting a directory's last *file* prunes the directory at commit
       // instead). Unreadable content is deletable -- only the entry's shape matters.
-      await this.host.gitCache.assertWorktreePathWritable(base, path);
       if (await this.host.gitCache.pathEntryAtCommit(base, path) === undefined) {
         throw new Error(`${path}: no such file`);
       }
+      await this.host.gitCache.assertWorktreePathWritable(base, path);
+      // As in writeFile: a re-root meanwhile invalidates the checks.
+      if (this.#pinBase() !== base) return this.deleteFile(path);
+      // A concurrent call may have set a submodule at the path meanwhile.
+      assertNotGitlink(path, this.turn.getOverlayFiles(this.worktreeId).get(path));
     }
     this.turn.appendChange(this.worktreeId, path, { remove: true });
   }
 
   async grep(pattern: RegExp, path?: string | string[]): Promise<string> {
-    let { files, errors, single } = await this.#grepFiles(path);
-    let out: string[] = [];
-    for (let file of files) {
-      for (let match of matchLines(file.text, pattern)) {
-        out.push(single
-            ? `${match.line}:${match.text}`
-            : `${file.path}:${match.line}:${match.text}`);
-      }
-    }
-    if (out.length === 0) out.push("(no matches)");
-    out.push(...errors.map(error => `(skipped: ${error.error})`));
-    return out.join("\n");
+    let scan = await scanWorkpieceForGrep(this.host.gitCache, this.turn, this.worktreeId,
+        this.#pinBase(), path, pattern, MAX_BINDING_GREP_CHARS);
+    return formatGrep(scan, Infinity);
   }
 
   async structuredGrep(pattern: RegExp, path?: string | string[])
       : Promise<StructuredGrepResult> {
-    let { files, errors } = await this.#grepFiles(path);
-    return {
-      matches: files.flatMap(file =>
-          matchLines(file.text, pattern).map(match => ({ file: file.path, ...match }))),
-      errors,
-    };
+    let { matches, errors, omitted } = await scanWorkpieceForGrep(this.host.gitCache, this.turn,
+        this.worktreeId, this.#pinBase(), path, pattern, MAX_BINDING_GREP_CHARS);
+    // All matches are promised, so a search with more than fit fails rather than returning some.
+    if (omitted) {
+      throw new Error(`structuredGrep() matched ${matches.length + omitted} lines, more than ` +
+          `fit in one result (${MAX_BINDING_GREP_CHARS} characters). Narrow the pattern or the path.`);
+    }
+    return { matches, errors };
   }
 
-  // Resolves a grep path argument to the searchable files' text. Each listed scope is a file or
-  // a directory to scan recursively in the overlay-over-base view (undefined means the whole
-  // tree); unsearchable files -- symlinks, submodules, oversized and binary blobs -- and listed
-  // paths that don't exist degrade to error entries, except that when *every* listed scope
-  // fails, the whole call throws (so a lone bad path is an exception, not an easily-missed
-  // one-line result). Missing base blobs are filled in one batched pull across all scopes --
-  // the reason the argument accepts an array -- never a serial walk-and-fetch; an oversized
-  // blob (measured, or omitted by the pull's own filter) drops out of the batch with an error
-  // entry rather than failing it.
-  async #grepFiles(pathArg: string | string[] | undefined): Promise<{
-    files: { path: string, text: string }[],
-    errors: GrepFileError[],
-    single: boolean,
-  }> {
+  async listSubmodules(): Promise<WorktreeSubmoduleEntry[]> {
     let base = this.#pinBase();
+    let listing = await this.host.gitCache.listCommitTreePaths(base, undefined, { recursive: true });
+    // As in writeFile: a re-root meanwhile leaves the listing describing another base.
+    if (this.#pinBase() !== base) return this.listSubmodules();
     let overlay = this.turn.getOverlayFiles(this.worktreeId);
     let removed = this.turn.getRemovedPaths(this.worktreeId);
-
-    // Overlapping scopes (["src", "src/util.js"]) resolve to one candidate per path, and one
-    // error entry per unsearchable file, no matter how many scopes cover it.
-    let scopes = [...new Set(typeof pathArg === "string" ? [pathArg] : pathArg ?? [""])];
-    let candidates = new Map<string, GrepCandidate>();
-    let errorByFile = new Map<string, string>();
-    let failedScopes = new Map<string, string>();
-    // Scopes that named a base file directly: unreadable *content* (oversized/binary),
-    // discovered only after the batched pull, still counts as the scope failing.
-    let namedFiles = new Set<string>();
-    let single = false;
-
-    for (let scope of scopes) {
-      let overlayText = overlay.get(scope);
-      if (scope !== "" && overlayText !== undefined) {
-        candidates.set(scope, { path: scope });
-        single = typeof pathArg === "string";
-        continue;
-      }
-      let entry = scope !== "" && removed.has(scope)
-          ? undefined : await this.host.gitCache.pathEntryAtCommit(base, scope);
-      if (entry !== undefined && entry.kind !== "dir") {
-        if (entry.kind === "symlink" || entry.kind === "submodule") {
-          failedScopes.set(scope, `${scope} is a ${entry.kind}`);
-          continue;
-        }
-        candidates.set(scope, { path: scope, oid: entry.oid });
-        namedFiles.add(scope);
-        single = typeof pathArg === "string";
-        continue;
-      }
-
-      // A directory scope: its base entries (when it exists in the base) plus the overlay's
-      // paths under it. A scope with neither doesn't exist.
-      let prefix = scope === "" ? "" : `${scope}/`;
-      let found = false;
-      if (entry !== undefined) {
-        found = true;
-        for (let treeEntry of await this.host.gitCache.listCommitTreePaths(
-            base, scope === "" ? undefined : scope, { recursive: true })) {
-          if (treeEntry.kind === "dir") continue;
-          if (treeEntry.kind === "symlink" || treeEntry.kind === "submodule") {
-            errorByFile.set(treeEntry.path, `${treeEntry.path} is a ${treeEntry.kind}`);
-            continue;
-          }
-          if (removed.has(treeEntry.path) || overlay.has(treeEntry.path)) continue;
-          candidates.set(treeEntry.path, { path: treeEntry.path, oid: treeEntry.oid });
-        }
-      }
-      for (let overlayPath of overlay.keys()) {
-        if (prefix === "" || overlayPath.startsWith(prefix)) {
-          candidates.set(overlayPath, { path: overlayPath });
-          found = true;
-        }
-      }
-      if (!found) failedScopes.set(scope, `${scope}: no such file or directory`);
-    }
-
-    // One batched fetch for every missing base blob, across all scopes. Paths with identical
-    // content share one blob oid, so each oid maps to every path holding it: an oversized blob
-    // then notes each of those files, keeping the one-error-per-skipped-file promise.
-    let missing = new Map<GitOid, string[]>();
-    for (let candidate of candidates.values()) {
-      if (candidate.oid !== undefined && !this.host.gitCache.hasLocalObject(candidate.oid)) {
-        let missingPaths = missing.get(candidate.oid);
-        if (missingPaths === undefined) missing.set(candidate.oid, missingPaths = []);
-        missingPaths.push(candidate.path);
+    let commits = new Map<string, string>();
+    for (let entry of listing) {
+      if (entry.kind === "submodule" && !removed.has(entry.path) && !overlay.has(entry.path)) {
+        commits.set(entry.path, entry.oid);
       }
     }
-    let skipped = new Set<GitOid>();
-    while (missing.size > 0) {
-      try {
-        await this.host.gitCache.ensureGitObjects([...missing.keys()], {
-          type: "blob",
-          commitHistory: { kind: "depth", depth: 1 },
-          filterBlobSize: MAX_GIT_OBJECT_SIZE + 1,
-        });
-        break;
-      } catch (err) {
-        if (err instanceof GitObjectTooLargeError && missing.has(err.oid)) {
-          for (let missingPath of missing.get(err.oid)!) {
-            errorByFile.set(missingPath, `${missingPath} is too large to read`);
-          }
-          skipped.add(err.oid);
-          missing.delete(err.oid);
-          continue;  // retry the rest of the batch (already-pulled blobs are skipped)
-        }
-        throw err;
-      }
+    for (let [path, value] of overlay) {
+      if (isGitlinkRef(value)) commits.set(path, value.commitId);
     }
+    return [...commits].toSorted(([a], [b]) => a < b ? -1 : 1)
+        .map(([path, commitId]) => ({ path, commitId }));
+  }
 
-    let files: { path: string, text: string }[] = [];
-    for (let candidate of [...candidates.values()]
-        .toSorted((a, b) => a.path < b.path ? -1 : 1)) {
-      if (candidate.oid === undefined) {
-        files.push({ path: candidate.path, text: overlay.get(candidate.path)! });
-        continue;
+  async setSubmodule(path: string, commitId: string): Promise<void> {
+    // A child's commit belongs to another repository, so unlike a commit this workspace diffs or
+    // builds on, it is checked for its shape alone and never looked up.
+    validateCodeChangeSchema({ [this.worktreeId]: [[path, { setGitlink: { commitId } }]] });
+    // Git requires every `.gitmodules` and `.gitattributes` entry to be a blob: `fsck`, and with
+    // it a host's push checks, refuses a tree with a gitlink of either name, at any depth.
+    let name = path.slice(path.lastIndexOf("/") + 1);
+    let file = blobOnlyGitFileNamed(name);
+    if (file !== undefined) {
+      throw new Error(`${path}: git keeps the name ${JSON.stringify(name)} for the ${file} ` +
+          "file, so it can't be a submodule");
+    }
+    await this.#atGitlink(path, current => {
+      if (current === null) throw new Error(`${path} already exists and is not a submodule`);
+      if (current !== commitId) {
+        this.turn.appendChange(this.worktreeId, path, { setGitlink: { commitId } });
       }
-      if (skipped.has(candidate.oid)) continue;
-      try {
-        files.push({
-          path: candidate.path,
-          text: await this.host.gitCache.readTextBlob(candidate.oid, base, candidate.path),
-        });
-      } catch (err) {
-        if (err instanceof UnreadableContentError) {
-          errorByFile.set(candidate.path, err.message);
-          continue;
-        }
-        throw err;
+    });
+  }
+
+  async deleteSubmodule(path: string): Promise<void> {
+    await this.#atGitlink(path, current => {
+      if (typeof current !== "string") throw new Error(`${path}: no such submodule`);
+      this.turn.appendChange(this.worktreeId, path, { remove: true });
+    });
+  }
+
+  // Calls `act` with what the worktree holds at `path`: the commit a gitlink there pins, null
+  // for anything else (a file, a symlink, a directory), or undefined for nothing; throws if the
+  // path has no place in the worktree (see assertWorktreeHasPlaceFor). `act` runs in the same
+  // synchronous step as the last check, so what it appends can't race another call's: a write
+  // or a command's re-root (WorktreeTurnAccess.reRoot) while the base was read starts the read
+  // again, and nothing else can land between the answer and `act`.
+  async #atGitlink(path: string, act: (current: string | null | undefined) => void)
+      : Promise<void> {
+    for (;;) {
+      let base = this.#pinBase();
+      let revision = this.turn.getRevision(this.worktreeId);
+      let overlay = this.turn.getOverlayFiles(this.worktreeId);
+      let held = overlay.get(path);
+      if (held !== undefined) return act(isGitlinkRef(held) ? held.commitId : null);
+      // Files the session wrote beneath the path make it a directory.
+      if ([...overlay.keys()].some(overlayPath => overlayPath.startsWith(`${path}/`))) {
+        return act(null);
       }
+      assertOverlayRoomAt(path, overlay);
+      if (this.turn.getRemovedPaths(this.worktreeId).has(path)) return act(undefined);
+      await this.host.gitCache.assertWorktreeHasPlaceFor(base, path);
+      let entry = await this.host.gitCache.pathEntryAtCommit(base, path);
+      if (this.#pinBase() !== base || this.turn.getRevision(this.worktreeId) !== revision) continue;
+      return act(entry === undefined ? undefined : entry.kind === "submodule" ? entry.oid : null);
     }
-
-    // The all-listed-scopes-failed throw. A directly named file whose content proved unreadable
-    // failed its scope too; a scope that resolved (the root always does) succeeded even if it
-    // yielded nothing searchable. An empty array lists nothing, so it fails nothing: an empty
-    // result.
-    for (let scope of namedFiles) {
-      let message = errorByFile.get(scope);
-      if (message !== undefined) failedScopes.set(scope, message);
-    }
-    if (scopes.length > 0 && failedScopes.size === scopes.length) {
-      throw new Error([...failedScopes.values()].join("; "));
-    }
-    for (let [file, message] of failedScopes) errorByFile.set(file, message);
-
-    let errors = [...errorByFile]
-        .map(([file, message]) => ({ file, error: message }))
-        .toSorted((a, b) => a.file < b.file ? -1 : 1);
-    return { files, errors, single };
   }
 
   async commit(message: string): Promise<string> {
+    // Resolved first: it may be an RPC, and the worktree state read below shouldn't go stale
+    // across it.
+    let author = commitIdentityForAuthor(await this.author());
     let base = this.#pinBase();
     let previousHead = this.#head();
 
@@ -390,35 +408,95 @@ export class WorktreeSessionImpl extends RpcTarget implements Worktree {
     // auto-commits since, they simply never appear in this commit's ancestry (squash semantics;
     // see WorktreeRecord). The overlay may include lazily-read untouched files; content
     // addressing makes rewriting them a no-op that reuses their blob oids and modes.
-    let changes = new Map<string, string | null>();
-    for (let [path, text] of this.turn.getOverlayFiles(this.worktreeId)) {
-      changes.set(path, text);
-    }
-    for (let path of this.turn.getRemovedPaths(this.worktreeId)) {
-      changes.set(path, null);
-    }
-    let commit = await this.host.gitStore.writeChangedFilesAsCommit(changes, {
+    let changes = worktreeChanges(this.turn, this.worktreeId);
+    let commit = await this.host.gitCache.writeChangedFilesAsCommit(changes, {
       treeBase: base,
       parents: [previousHead],
-      // The turn's initiator: in a collaborative chat, a collaborator's work is attributed to
-      // the collaborator, matching how accepted commits use the acting user's profile.
-      author: commitIdentityForAuthor(this.initiator),
+      author,
       message,
       timestamp: new Date(),
     });
 
-    // The chat's pin, the record's pinBase, and the epoch's rows are all deliberately
-    // untouched: the rows remain the single durable record of the overlay, so replaying them
-    // on top of the unchanged pin cannot double-apply. Only the head advances -- in memory now,
-    // durably at the step's barrier (see WorktreeTurnAccess.appendCommit).
+    // The record's pinBase and the epoch's rows are deliberately untouched: the rows remain the
+    // single durable record of the overlay, so replaying them on top of the unchanged base
+    // cannot double-apply. Only the head advances -- in memory now, durably at the step's
+    // barrier (see WorktreeTurnAccess.appendCommit) -- and a worktree not yet pinned in the
+    // chat pins at its (unchanged) base, so the advancement is a revertable proposed change.
     this.turn.appendCommit(this.worktreeId, commit, previousHead);
     return commit;
   }
 
   async diff(commitId?: string): Promise<string> {
+    let parts: string[] = [];
+    for (let change of await this.#changes(commitId)) {
+      if ("submodule" in change) {
+        let { path, oldCommitId, newCommitId } = change.submodule;
+        // As git renders a gitlink: its mode on addition or removal, then its commit as a
+        // one-line file.
+        if (oldCommitId === undefined || newCommitId === undefined) {
+          parts.push([`diff --git a/${path} b/${path}`,
+                      `${oldCommitId === undefined ? "new" : "deleted"} file mode 160000`]
+              .join("\n"));
+        }
+        parts.push(formatUnifiedDiff(
+            path,
+            oldCommitId === undefined ? "" : `Subproject commit ${oldCommitId}\n`,
+            newCommitId === undefined ? "" : `Subproject commit ${newCommitId}\n`,
+            oldCommitId !== undefined, newCommitId !== undefined)!);
+        continue;
+      }
+      let file = change.file;
+      if (file.note !== undefined) {
+        parts.push(`(cannot diff ${file.path}: ${file.note})`);
+        continue;
+      }
+      // An executable's mode is spelled as git spells it, ahead of the content diff (if any): a
+      // mode change, or an added/removed executable. (Git also spells out the default 100644 of
+      // an added/removed regular file; that is left implied here, to keep the common case terse.)
+      let modeLines = gitModeLines(file);
+      if (modeLines.length > 0) {
+        parts.push([`diff --git a/${file.path} b/${file.path}`, ...modeLines].join("\n"));
+        if (file.oldText === file.newText) continue;  // only the mode changed
+      }
+      let diff = formatUnifiedDiff(file.path, file.oldText ?? "", file.newText ?? "",
+                                   file.oldText !== undefined, file.newText !== undefined);
+      if (diff !== undefined) parts.push(diff);
+    }
+    return parts.join("\n");
+  }
+
+  async structuredDiff(commitId?: string): Promise<StructuredDiffResult> {
+    let result: StructuredDiffResult = { files: [], submodules: [], errors: [] };
+    for (let change of await this.#changes(commitId)) {
+      if ("submodule" in change) {
+        result.submodules.push(change.submodule);
+        continue;
+      }
+      let file = change.file;
+      if (file.note !== undefined) {
+        result.errors.push({ file: file.path, error: file.note });
+        continue;
+      }
+      let status: DiffFile["status"] = file.oldText === undefined ? "added"
+          : file.newText === undefined ? "removed" : "modified";
+      let entry: DiffFile = { path: file.path, status,
+                              hunks: structuredHunks(file.oldText ?? "", file.newText ?? "") };
+      if (file.oldKind !== undefined) entry.oldKind = file.oldKind;
+      if (file.newKind !== undefined) entry.newKind = file.newKind;
+      result.files.push(entry);
+    }
+    return result;
+  }
+
+  // What differs between the worktree and `commitId` (default HEAD), in path order: each changed
+  // file with its text on both sides (undefined where absent) or a note explaining why it cannot
+  // be diffed as text, and each changed gitlink with its commits. A path whose type changed to
+  // or from a gitlink contributes both, the removal first, as git orders them.
+  async #changes(commitId?: string)
+      : Promise<({ file: ChangedFile } | { submodule: DiffSubmodule })[]> {
     let base = this.#pinBase();
     let target = commitId !== undefined
-        ? this.host.gitCache.resolveCommitRef(commitId) : this.#head();
+        ? this.host.gitCache.resolveCommitId(commitId) : this.#head();
     let overlay = this.turn.getOverlayFiles(this.worktreeId);
     let removed = this.turn.getRemovedPaths(this.worktreeId);
 
@@ -428,64 +506,161 @@ export class WorktreeSessionImpl extends RpcTarget implements Worktree {
     for (let path of overlay.keys()) paths.add(path);
     for (let path of removed) paths.add(path);
 
-    // A side that cannot be rendered as text -- a symlink or submodule entry, or unreadable
-    // (oversized/binary) content -- contributes a note carrying its descriptive error instead
+    // A side that cannot be rendered as text -- a symlink entry, or unreadable (binary)
+    // content -- contributes a note carrying its descriptive error instead
     // of a diff. Only those expected shapes degrade to notes: the entry's kind is resolved
     // first and the text read catches exactly UnreadableContentError, so an operational
     // failure (a pull outage, a corrupt object) still fails the diff rather than silently
-    // rendering an incomplete one.
-    let readSide = async (commit: string, path: string)
-        : Promise<{ text?: string, note?: string }> => {
+    // rendering an incomplete one. A gitlink side carries its commit, never read.
+    let readSide = async (commit: string, path: string): Promise<DiffSide> => {
       let entry = await this.host.gitCache.pathEntryAtCommit(commit, path);
       if (entry === undefined || entry.kind === "dir") return {};
-      if (entry.kind === "submodule") {
-        return { note: `${path} is a submodule (gitlink) pointing at commit ${entry.oid}` };
-      }
+      if (entry.kind === "submodule") return { gitlink: entry.oid };
       try {
         let text = await this.host.gitCache.readTextBlob(entry.oid, entry.referencedBy, path);
         // A symlink's blob is its target, so the note names it (the shape readFile throws).
-        return entry.kind === "symlink" ? { note: `${path} is a symlink to ${text}` } : { text };
+        return entry.kind === "symlink" ? { note: `${path} is a symlink to ${text}` }
+            : { text, kind: entry.kind };
       } catch (err) {
         if (err instanceof UnreadableContentError) return { note: err.message };
         throw err;
       }
     };
 
-    let parts: string[] = [];
+    let changes: ({ file: ChangedFile } | { submodule: DiffSubmodule })[] = [];
     for (let path of [...paths].toSorted()) {
       let oldSide = await readSide(target, path);
-      let newSide: { text?: string, note?: string };
-      if (overlay.has(path)) {
-        newSide = { text: overlay.get(path) };
+      let newSide: DiffSide;
+      const value = overlay.get(path);
+      if (isGitlinkRef(value)) {
+        newSide = { gitlink: value.commitId };
+      } else if (value !== undefined) {
+        // An overlay file keeps its base entry's mode (the one a commit would write, see
+        // WorkspaceGitCache.writeChangedFilesAsCommit); a new one is a regular file.
+        let baseEntry = await this.host.gitCache.pathEntryAtCommit(base, path);
+        newSide = typeof value === "string" ? { text: value,
+          kind: baseEntry?.kind === "executable" ? "executable" : "file" } : {note: "binary content changed"};
       } else if (removed.has(path)) {
         newSide = {};  // removed: no current text
       } else {
         newSide = await readSide(base, path);
       }
-      if (oldSide.note !== undefined || newSide.note !== undefined) {
-        parts.push(`(cannot diff ${path}: ${oldSide.note ?? newSide.note})`);
-        continue;
+
+      let submodule: DiffSubmodule | undefined;
+      if (oldSide.gitlink !== newSide.gitlink) {
+        submodule = { path };
+        if (oldSide.gitlink !== undefined) submodule.oldCommitId = oldSide.gitlink;
+        if (newSide.gitlink !== undefined) submodule.newCommitId = newSide.gitlink;
       }
-      if (oldSide.text === newSide.text) continue;
-      let diff = formatUnifiedDiff(path, oldSide.text ?? "", newSide.text ?? "",
-                                   oldSide.text !== undefined, newSide.text !== undefined);
-      if (diff !== undefined) parts.push(diff);
+      // A gitlink side holds no file, so the other side's file (if any) was added or removed.
+      let oldFile = oldSide.gitlink === undefined ? oldSide : {};
+      let newFile = newSide.gitlink === undefined ? newSide : {};
+      let file: ChangedFile | undefined;
+      if (oldFile.note !== undefined || newFile.note !== undefined) {
+        file = { path, note: oldFile.note ?? newFile.note };
+      } else if (oldFile.text !== newFile.text || oldFile.kind !== newFile.kind) {
+        file = { path, oldText: oldFile.text, newText: newFile.text,
+                 oldKind: oldFile.kind, newKind: newFile.kind };
+      }
+      let fileChange = file === undefined ? [] : [{ file }];
+      let submoduleChange = submodule === undefined ? [] : [{ submodule }];
+      changes.push(...(oldSide.gitlink !== undefined
+          ? [...submoduleChange, ...fileChange] : [...fileChange, ...submoduleChange]));
     }
-    return parts.join("\n");
+    return changes;
+  }
+
+  /**
+   * Unvalidated: validation would wrap the returned stub in a Proxy, which the runtime exports as
+   * a new capability of its own, one that isn't persistent (so the gatekeeper couldn't store it)
+   * and whose methods it can't find. It takes no arguments, and WorktreeReplicatorImpl validates
+   * its own.
+   */
+  @skipRpcValidation()
+  async getReplicator(): Promise<WorktreeReplicator> {
+    if (!this.host.getWorktreeReplicator) throw new Error("This worktree can't be replicated.");
+    return this.host.getWorktreeReplicator(this.worktreeId);
   }
 }
 
-// The lines of `text` matching `pattern`, 1-based, in order. The RegExp arrived over RPC
-// (structured clone); match against a fresh copy with lastIndex reset per line, so a sticky or
-// global flag can't skip lines.
-function matchLines(text: string, pattern: RegExp): { line: number, text: string }[] {
-  let re = new RegExp(pattern.source, pattern.flags);
-  let lines = text.split("\n");
-  if (lines.at(-1) === "") lines.pop();
-  let out: { line: number, text: string }[] = [];
-  for (let [index, line] of lines.entries()) {
-    re.lastIndex = 0;
-    if (re.test(line)) out.push({ line: index + 1, text: line });
+/**
+ * The worktree's current content as changes to its base commit (WorktreeTurnAccess.getBaseCommit):
+ * the overlay's files, and null for each removed path. A tree of its current files is the base's
+ * tree with these applied (WorkspaceGitCache.writeChangedTree).
+ */
+export function worktreeChanges(turn: WorktreeTurnAccess, worktreeId: WorkpieceId)
+    : Map<string, FileContent | null> {
+  let changes = new Map<string, FileContent | null>(turn.getOverlayFiles(worktreeId));
+  for (let path of turn.getRemovedPaths(worktreeId)) changes.set(path, null);
+  return changes;
+}
+
+/** Validates a readBytes range against a file of `size` bytes; no range means the whole file. */
+function checkByteRange(range: {offset: number; length: number} | undefined, size: number)
+    : {offset: number; length: number} {
+  const offset = range?.offset ?? 0, length = range?.length ?? size;
+  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0 ||
+      offset > size || length > size - offset) throw new Error("Invalid byte range.");
+  return {offset, length};
+}
+
+/**
+ * One side of a path being diffed: its text and kind (absent where it doesn't exist), a
+ * gitlink's commit, or a note.
+ */
+type DiffSide = { text?: string, kind?: DiffFileKind, gitlink?: string, note?: string };
+
+/** One path found to differ by WorktreeSessionImpl's diff operations. */
+type ChangedFile = {
+  path: string,
+  oldText?: string,
+  newText?: string,
+  oldKind?: DiffFileKind,
+  newKind?: DiffFileKind,
+  note?: string,
+};
+
+/** The git tree modes of the diffable kinds, as a diff's mode lines spell them. */
+const GIT_FILE_MODES: Record<DiffFileKind, string> = { file: "100644", executable: "100755" };
+
+/**
+ * The git-style mode lines diff() renders for a file: for a mode change, or for an added or
+ * removed executable. None otherwise.
+ */
+function gitModeLines({ oldKind, newKind }: ChangedFile): string[] {
+  if (oldKind !== undefined && newKind !== undefined) {
+    return oldKind === newKind ? []
+        : [`old mode ${GIT_FILE_MODES[oldKind]}`, `new mode ${GIT_FILE_MODES[newKind]}`];
   }
-  return out;
+  if (newKind === "executable") return [`new file mode ${GIT_FILE_MODES[newKind]}`];
+  if (oldKind === "executable") return [`deleted file mode ${GIT_FILE_MODES[oldKind]}`];
+  return [];
+}
+
+/**
+ * One file's before/after as structured hunks: the same jsdiff hunks (and options)
+ * formatUnifiedDiff renders, numbered line by line, with headers spelled exactly as the rendered
+ * diff spells them -- including git's convention that a zero-count side names the line it
+ * attaches after, where jsdiff's structured starts point one past it.
+ */
+function structuredHunks(oldText: string, newText: string): DiffHunk[] {
+  let patch = structuredPatch("", "", oldText, newText, undefined, undefined, { context: 3 });
+  return patch.hunks.map(hunk => {
+    let oldStart = hunk.oldLines === 0 ? hunk.oldStart - 1 : hunk.oldStart;
+    let newStart = hunk.newLines === 0 ? hunk.newStart - 1 : hunk.newStart;
+    let oldLine = oldStart;
+    let newLine = newStart;
+    let lines = hunk.lines.map((raw): DiffLine => {
+      let text = raw.slice(1);
+      switch (raw[0]) {
+        case "+": return { kind: "added", text, newLineNumber: newLine++ };
+        case "-": return { kind: "removed", text, oldLineNumber: oldLine++ };
+        // The `\ No newline at end of file` marker: kept whole, and numbered on neither side.
+        case "\\": return { kind: "context", text: raw };
+        default:
+          return { kind: "context", text, oldLineNumber: oldLine++, newLineNumber: newLine++ };
+      }
+    });
+    return { header: `@@ -${oldStart},${hunk.oldLines} +${newStart},${hunk.newLines} @@`, lines };
+  });
 }

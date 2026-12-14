@@ -13,6 +13,10 @@
       "types": "./vitest-task-vite-config.ts",
       "import": "./vitest-task-vite-config.ts"
     },
+    "./assets-build-id": {
+      "types": "./assets-build-id.ts",
+      "import": "./assets-build-id.ts"
+    },
     "./gatekeeper-configurator": {
       "types": "./gatekeeper-configurator-vite-config.ts",
       "import": "./gatekeeper-configurator-vite-config.ts"
@@ -37,16 +41,26 @@
       "types": "./release/manifest-lib.ts",
       "import": "./release/manifest-lib.ts"
     },
-    "./oxlint-plugin": "./oxlint-plugin.mjs"
+    "./worker-config": {
+      "types": "./worker-config.ts",
+      "import": "./worker-config.ts"
+    },
+    "./property-runs": {
+      "types": "./property-runs.ts",
+      "import": "./property-runs.ts"
+    },
+    "./oxlint-plugin": "./oxlint-plugin.ts"
   },
   "dependencies": {
+    "@cloudflare/config": "0.32.1",
     "aws4fetch": "^1.0.20",
     "jsonc-parser": "^3.3.1",
-    "typescript6": "npm:typescript@6.0.3",
-    "vite": "catalog:"
+    "typescript6": "catalog:",
+    "vite": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@types/node": "26.1.0",
-    "jsdom": "^26.1.0"
+    "vite-plus": "catalog:"
   }
 }

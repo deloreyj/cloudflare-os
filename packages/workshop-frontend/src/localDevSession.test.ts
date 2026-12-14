@@ -30,7 +30,7 @@ describe('localDevCallbackUrl', () => {
 })
 
 import { RpcStub, RpcTarget } from 'capnweb'
-import type { AiChatMetadata, CodeChangeSubmission, SlashCommandRequest, WorkpiecesSubscriber } from '@gadgets/workshop-shared/api'
+import type { AiChatMetadata, CodeChangeSubmission, FileAtCommit, SlashCommandRequest, TreeNode, WorkpiecesSubscriber } from '@gadgets/workshop-shared/api'
 import { connectLocalDevCode } from './localDevSession'
 
 class LocalDevTestOverseer extends RpcTarget {
@@ -52,15 +52,22 @@ class LocalDevTestOverseer extends RpcTarget {
       }
     }())
   }
-  async getCodeAtCommit() {
-    return { files: [['old.txt', 'old'], ['keep.txt', 'same']] as [string, string][] }
+  async listTree(): Promise<TreeNode[]> {
+    return [{ name: 'keep.txt', kind: 'file' }, { name: 'old.txt', kind: 'file' }]
+  }
+  async readFilesAtCommit(_commit: string, paths: string[]): Promise<[string, FileAtCommit][]> {
+    const files: Record<string, string> = { 'old.txt': 'old', 'keep.txt': 'same' }
+    return paths.map(path => [path, { kind: 'text', text: files[path] }])
+  }
+  async readBlob(): Promise<ReadableStream<Uint8Array>> {
+    throw new Error('no blobs in this fixture')
   }
   async newChat(_message: string | SlashCommandRequest, model: string | null) {
     this.model = model
     return 1
   }
   async listChats(): Promise<AiChatMetadata[]> {
-    return [{ id: 1, title: 'Local', started: new Date(), lastActive: new Date() }]
+    return [{ id: 1, title: 'Local', started: new Date(), lastActive: new Date(), mode: 'review' }]
   }
   async submitCodeChange(_chat: number, submission: CodeChangeSubmission) {
     this.submissions.push(submission)

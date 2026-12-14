@@ -1,6 +1,9 @@
-import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import capnwebValidate from "capnweb-validate/vite";
 import { defineConfig } from "vitest/config";
+import deployed from "./cloudflare.config.ts";
+
+const { compatibilityDate, compatibilityFlags } = deployed.worker;
 
 export default defineConfig({
   plugins: [
@@ -8,8 +11,8 @@ export default defineConfig({
     cloudflareTest({
       main: "./src/worker.ts",
       miniflare: {
-        compatibilityDate: "2026-02-02",
-        compatibilityFlags: ["allow_irrevocable_stub_storage"],
+        compatibilityDate,
+        compatibilityFlags,
       },
     }),
   ],

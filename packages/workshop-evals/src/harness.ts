@@ -1,4 +1,4 @@
-import type { AgentTurnResult } from "@gadgets/integration-tests/agent-session";
+import type { AgentTurnResult, Connection } from "@gadgets/integration-tests/agent-session";
 import type { AiChatMessage } from "@gadgets/workshop-shared/api";
 import {
   attachHarnessRunToError, createHarness, normalizeHarnessRun, type JsonValue,
@@ -6,10 +6,13 @@ import {
 } from "vitest-evals";
 import { EVAL_AGENT_BUDGET_MS, EVAL_VERIFICATION_BUDGET_MS } from "./budgets.js";
 import { resolveEvalModel, type EvalIdentity } from "./config.js";
-import type { EvalCheck, EvalRunInput, EvalRunOutput, EvalTask, EvalTurnResult } from "./task.js";
+import {
+  usesThings, type EvalCheck, type EvalRunInput, type EvalRunOutput, type EvalTask,
+  type EvalTurnResult,
+} from "./task.js";
 import { measureHistory, toTranscriptEvents } from "./transcript.js";
 import {
-  openLocalEvalTarget, type LocalEvalTarget, type LocalModelAccess,
+  addSkills, messageOptions, openLocalEvalTarget, type LocalEvalTarget, type LocalModelAccess,
 } from "./target.js";
 import { EvalVerifier } from "./verifier.js";
 
@@ -64,15 +67,20 @@ export function createWorkshopHarness(
       try {
         const agentTurnBudget = Math.floor(EVAL_AGENT_BUDGET_MS / task.turns.length);
         const verificationBudget = Math.floor(EVAL_VERIFICATION_BUDGET_MS / task.turns.length);
-        opened = await openLocalEvalTarget(access, model, agentTurnBudget);
+        const things = usesThings(task) ? new Map<string, Connection>() : undefined;
+        opened = await openLocalEvalTarget(
+            access, model, agentTurnBudget, task.modelSettings, things !== undefined);
 
         for (const turn of task.turns) {
+          if (turn.skills !== undefined) await addSkills(opened.session, turn.skills);
+          const message = things && await messageOptions(opened.session, turn, things);
           const turnStartedAt = Date.now();
           const previousSequence = history.at(-1)?.sequence ?? -1;
           unrecordedPrompt = turn.prompt;
           const running = opened.session.runTurn(turn.prompt, {
             timeoutMs: agentTurnBudget,
             signal,
+            ...(message ? { message } : {}),
           });
           const result = await withTimeout(
               running, agentTurnBudget + verificationBudget,
@@ -84,15 +92,10 @@ export function createWorkshopHarness(
             unrecordedPrompt = undefined;
           }
           if (result.history.length > 0) history = result.history;
-          const cumulativeCost = result.usage.observedCumulativeChatCostUsd ??
-            usage.observedCumulativeChatCostUsd;
-          usage = {};
-          if (result.usage.lastStepTokens !== undefined) {
-            usage.lastStepTokens = result.usage.lastStepTokens;
-          }
-          if (cumulativeCost !== undefined) {
-            usage.observedCumulativeChatCostUsd = cumulativeCost;
-          }
+          // Cost, token totals and steps cover the whole chat so far, so a turn that reports none
+          // keeps the last ones. The last step's tokens are the turn's own.
+          const { lastStepTokens: _, ...totals } = usage;
+          usage = { ...totals, ...result.usage };
           const verificationStartedAt = Date.now();
           const verificationDeadline = verificationStartedAt + verificationBudget;
           if (result.outcome.status !== "completed" || signal?.aborted) {
@@ -108,7 +111,8 @@ export function createWorkshopHarness(
             });
             break;
           }
-          const verifier = new EvalVerifier(opened.session, result.workpieces);
+          const messages = result.history.filter(message => message.sequence > previousSequence);
+          const verifier = new EvalVerifier(opened.session, result.workpieces, messages, result);
           let checks: EvalCheck[];
           try {
             checks = await beforeDeadline(
@@ -116,7 +120,7 @@ export function createWorkshopHarness(
                 "Eval verification exceeded its time budget", signal);
           } catch (error) {
             checks = [...verifier.results(), {
-              id: "verifier.timeout",
+              id: "verifier.incomplete",
               pass: false,
               evidence: error instanceof Error ? error.message : String(error),
             }];
@@ -177,14 +181,14 @@ export function createWorkshopHarness(
               throw error;
             }
 
-            const afterAccept = new EvalVerifier(session, result.workpieces);
+            const afterAccept = new EvalVerifier(session, result.workpieces, messages, result);
             try {
               checks.push(...await beforeDeadline(
                   () => afterAccept.collect(verifyAfterAccept), verificationDeadline,
                   "Post-accept verification exceeded its time budget", signal));
             } catch (error) {
               checks.push(...afterAccept.results(), {
-                id: "post-accept-verifier.timeout",
+                id: "post-accept-verifier.incomplete",
                 pass: false,
                 evidence: error instanceof Error ? error.message : String(error),
               });
@@ -225,9 +229,8 @@ export function createWorkshopHarness(
         turns.every(turn => turn.outcome.status === "completed") &&
         checks.length > 0 && checks.every(check => check.pass);
       const usageMetadata: Record<string, JsonValue> = {};
-      if (usage.lastStepTokens !== undefined) usageMetadata.lastStepTokens = usage.lastStepTokens;
-      if (usage.observedCumulativeChatCostUsd !== undefined) {
-        usageMetadata.observedCumulativeChatCostUsd = usage.observedCumulativeChatCostUsd;
+      for (const [key, value] of Object.entries(usage)) {
+        if (value !== undefined) usageMetadata[key] = value;
       }
       const events: TranscriptEvent[] = toTranscriptEvents(history);
       if (unrecordedPrompt !== undefined) {
